@@ -18,3 +18,5 @@ Scripts Tampermonkey de janvier-s. Ce dépôt est la source unique : chaque `git
 3. Tampermonkey propose la mise à jour (Tableau de bord, « Rechercher des mises à jour »).
 
 Le script du pont se régénère avec `npm run sync-userscript` dans le dépôt axelor-bridge.
+
+Le webhook Greasy Fork est configuré sur ce dépôt (événement push).
