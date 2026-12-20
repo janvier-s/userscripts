@@ -328,7 +328,8 @@
     }
     return { code: "vscode-not-running", message: notRunning(port2) };
   }
-  var notRunning = (port2) => `VS Code est injoignable sur le port ${port2}. VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
+  var notRunning = (port2) => `VS Code est injoignable sur le port ${port2}.
+VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
   async function localNetworkDenied() {
     try {
       const status = await navigator.permissions.query({ name: "local-network-access" });
@@ -340,7 +341,7 @@
 
   // src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.2.0 2026-12-20T14:53:55.434Z" : "dev";
+  var BUILD_ID = true ? "0.2.0 2026-12-20T15:18:04.472Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
@@ -383,6 +384,7 @@
       padding: "10px 14px",
       borderRadius: "6px",
       font: "13px/1.4 system-ui, sans-serif",
+      whiteSpace: "pre-line",
       color: "#fff",
       background: kind === "error" ? "#b3261e" : "#1f6feb",
       boxShadow: "0 2px 8px rgba(0,0,0,.3)",
@@ -461,7 +463,7 @@
     style.textContent = `
 ${BUTTON_SELECTOR}[data-state="idle"]:is(:hover, :focus-visible) { background: var(--bs-tertiary-bg, rgba(127,127,127,.25)) !important; }
 ${BUTTON_SELECTOR}[data-state="connected"]:is(:hover, :focus-visible) { filter: brightness(.9); }
-${BUTTON_SELECTOR}:not(:disabled):active { filter: brightness(.8); }
+${BUTTON_SELECTOR}:not(:disabled):active { filter: brightness(.94); }
 ${BUTTON_SELECTOR}:focus-visible { outline: 2px solid var(--bs-body-color, currentColor); outline-offset: 2px; }
 ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
 `;
