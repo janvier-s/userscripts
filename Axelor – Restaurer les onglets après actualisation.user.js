@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Axelor – Restaurer les onglets après actualisation
 // @namespace    axelor-poc
-// @version      0.11
+// @version      0.12
 // @description  Mémorise les onglets Axelor ouverts et les affiche de nouveau après une actualisation de la page ; chacun se charge au clic
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @match        https://*.aos.pok.biz/*
 // @match        https://*.aos.pok.mobi/*
+// @match        https://aos.pok.biz/*
+// @match        https://aos.pok.mobi/*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
