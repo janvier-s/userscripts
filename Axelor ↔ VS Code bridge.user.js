@@ -341,7 +341,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
 
   // src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.2.0 2026-12-20T15:18:04.472Z" : "dev";
+  var BUILD_ID = true ? "0.2.0 2026-12-20T15:22:14.479Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
@@ -461,7 +461,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     const style = document.createElement("style");
     style.setAttribute(ATTRIBUTE, STYLE_ID);
     style.textContent = `
-${BUTTON_SELECTOR}[data-state="idle"]:is(:hover, :focus-visible) { background: var(--bs-tertiary-bg, rgba(127,127,127,.25)) !important; }
+${BUTTON_SELECTOR}[data-state="idle"]:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--bs-body-color, #888) 20%, var(--bs-body-bg, transparent)) !important; }
 ${BUTTON_SELECTOR}[data-state="connected"]:is(:hover, :focus-visible) { filter: brightness(.9); }
 ${BUTTON_SELECTOR}:not(:disabled):active { filter: brightness(.94); }
 ${BUTTON_SELECTOR}:focus-visible { outline: 2px solid var(--bs-body-color, currentColor); outline-offset: 2px; }
