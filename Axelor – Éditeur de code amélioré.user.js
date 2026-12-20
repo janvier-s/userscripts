@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Axelor – Éditeur de code amélioré
 // @namespace    axelor-codeeditor-plus
-// @version      1.2.4
+// @version      1.2.5
 // @description  Coloration Groovy (champs seuls et dans le CDATA des actions XML), extraits de code et réglages Monaco confortables pour les champs CodeEditor d'Axelor.
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
@@ -287,6 +287,8 @@
   // evaluating and before the app's loader promise resolves.
   // ---------------------------------------------------------------------------
   const LOG_PREFIX = '[Axelor CodeEditor+]';
+  // Declared before the first handleMonaco() call: Monaco may already be on the page.
+  const watchedModels = new WeakSet();
   // Marker on the Monaco instance: one setup per instance, even if this script
   // is injected twice (e.g. Tampermonkey + manual console paste).
   const INIT_FLAG = '__axelorPlusInit';
@@ -550,8 +552,6 @@
   function isActionScriptXml(text) {
     return !!text && (ACTION_SCRIPT_RE.test(text) || GROOVY_SCRIPT_RE.test(text));
   }
-
-  const watchedModels = new WeakSet();
 
   function watchModel(m, model) {
     if (!model) return;
