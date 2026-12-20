@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Axelor ↔ VS Code bridge
 // @namespace    axelor-vscode-bridge
-// @version      0.1.2
+// @version      0.1.3
 // @description  Modifier les champs de code Axelor (éditeurs Monaco) dans VS Code. Nécessite l'extension VS Code compagnon "Axelor Bridge".
 // @license      MIT
 // @match        http://localhost:*/*
@@ -332,7 +332,7 @@
 
   // src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.1.2 2026-12-20T09:17:05.346Z" : "dev";
+  var BUILD_ID = true ? "0.1.3 2026-12-20T13:21:22.308Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
