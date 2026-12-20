@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Axelor ↔ VS Code bridge
 // @namespace    axelor-vscode-bridge
-// @version      0.1.3
+// @version      0.2.0
 // @description  Modifier les champs de code Axelor (éditeurs Monaco) dans VS Code. Nécessite l'extension VS Code compagnon "Axelor Bridge".
 // @license      MIT
 // @match        http://localhost:*/*
@@ -49,6 +49,14 @@
     const language = container?.getAttribute("data-mode-id") ?? "plaintext";
     const readonly = (container?.className ?? "").includes(READONLY_CLASS);
     return { uri, field, language, readonly };
+  }
+  var SCRIPT_LANGUAGES = { groovy: "groovy", js: "javascript", javascript: "javascript", sql: "sql" };
+  function detectLanguage(text, monacoLanguage) {
+    if (monacoLanguage !== "xml" && monacoLanguage !== "axelor-action-xml") {
+      return monacoLanguage;
+    }
+    const declared = /<script\b[^>]*\blanguage\s*=\s*["']([\w-]+)["']/i.exec(text)?.[1]?.toLowerCase();
+    return declared && SCRIPT_LANGUAGES[declared] || monacoLanguage;
   }
   function parseHash(hash) {
     const match = /^#\/ds\/([^/]+)\/edit\/(\d+)(?:[/?]|$)/.exec(hash);
@@ -332,7 +340,7 @@
 
   // src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.1.3 2026-12-20T13:21:22.308Z" : "dev";
+  var BUILD_ID = true ? "0.2.0 2026-12-20T14:53:55.434Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
@@ -399,32 +407,38 @@
   }
   function addButton(editor, onClick) {
     const container = editor.parentElement ?? editor;
-    const existing = container.querySelector(`:scope > [${ATTRIBUTE}="button"]`);
+    const header = panelHeader(container);
+    const host = header ?? container;
+    const existing = host.querySelector(`:scope > [${ATTRIBUTE}="button"]`);
     if (existing) {
       return existing;
     }
-    if (getComputedStyle(container).position === "static") {
-      container.style.position = "relative";
+    if (getComputedStyle(host).position === "static") {
+      host.style.position = "relative";
     }
+    ensureStyles();
     const button = document.createElement("button");
     button.type = "button";
     button.setAttribute(ATTRIBUTE, "button");
-    button.textContent = BUTTON_LABEL;
     button.dataset.state = "idle";
     Object.assign(button.style, {
       position: "absolute",
-      top: "4px",
-      right: "18px",
       zIndex: "20",
-      padding: "2px 8px",
-      border: "1px solid #3c8dbc",
-      borderRadius: "4px",
-      font: "12px system-ui, sans-serif",
-      background: "#fff",
-      color: "#1f4e79",
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      width: "30px",
+      height: "30px",
+      padding: "0",
+      borderRadius: "var(--bs-border-radius, 4px)",
+      font: `${ICON_SIZE}px/1 "Material Symbols Outlined"`,
+      fontFeatureSettings: '"liga"',
       cursor: "pointer",
-      opacity: "0.85"
+      boxShadow: "0 1px 3px rgba(0,0,0,.25)"
     });
+    label(button, "idle");
+    paint(button, "idle");
+    place(button, Boolean(header));
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -433,15 +447,58 @@
         onClick(current);
       }
     });
-    container.append(button);
+    host.append(button);
     return button;
+  }
+  var STYLE_ID = "style";
+  var BUTTON_SELECTOR = `[${ATTRIBUTE}="button"]`;
+  function ensureStyles() {
+    if (document.querySelector(`[${ATTRIBUTE}="${STYLE_ID}"]`)) {
+      return;
+    }
+    const style = document.createElement("style");
+    style.setAttribute(ATTRIBUTE, STYLE_ID);
+    style.textContent = `
+${BUTTON_SELECTOR}[data-state="idle"]:is(:hover, :focus-visible) { background: var(--bs-tertiary-bg, rgba(127,127,127,.25)) !important; }
+${BUTTON_SELECTOR}[data-state="connected"]:is(:hover, :focus-visible) { filter: brightness(.9); }
+${BUTTON_SELECTOR}:not(:disabled):active { filter: brightness(.8); }
+${BUTTON_SELECTOR}:focus-visible { outline: 2px solid var(--bs-body-color, currentColor); outline-offset: 2px; }
+${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
+`;
+    document.head.append(style);
+  }
+  var ICON_SIZE = 20;
+  var BUTTON_SIZE = 30;
+  var ICONS = { idle: "code", connecting: "sync", connected: "link" };
+  function label(button, state) {
+    const text = state === "connected" ? CONNECTED_LABEL : state === "connecting" ? CONNECTING_LABEL : BUTTON_LABEL;
+    button.textContent = ICONS[state];
+    button.title = text;
+    button.setAttribute("aria-label", text);
+  }
+  function panelHeader(container) {
+    return container.closest('[class*="_panel_"]')?.querySelector(':scope > [class*="_header_"]') ?? void 0;
+  }
+  function place(button, hostIsHeader) {
+    button.style.top = hostIsHeader ? `calc(50% - ${BUTTON_SIZE / 2}px)` : "6px";
+    button.style.right = hostIsHeader ? "8px" : "18px";
+  }
+  function paint(button, state) {
+    const connected = state === "connected";
+    Object.assign(button.style, {
+      border: `1px solid ${connected ? "var(--bs-primary, #3c8dbc)" : "var(--bs-border-color, #ccc)"}`,
+      background: connected ? "var(--bs-primary, #3c8dbc)" : "var(--bs-body-bg, transparent)",
+      color: connected ? "#fff" : "var(--bs-body-color, inherit)",
+      opacity: state === "connecting" ? "0.6" : "1"
+    });
   }
   function setButtonState(button, state) {
     if (button.dataset.state === state) {
       return;
     }
     button.dataset.state = state;
-    button.textContent = state === "connected" ? CONNECTED_LABEL : state === "connecting" ? CONNECTING_LABEL : BUTTON_LABEL;
+    paint(button, state);
+    label(button, state);
     button.disabled = state === "connecting";
   }
 
@@ -728,7 +785,7 @@
         id: this.recordId,
         field: this.field,
         version: this.version,
-        language: this.info?.language ?? "plaintext",
+        language: detectLanguage(this.currentText(), this.info?.language ?? "plaintext"),
         recordName: this.recordName
       };
     }
@@ -755,7 +812,7 @@
       this.send({
         title: document.title,
         url: window.location.href,
-        syntax: this.info?.language ?? "plaintext",
+        syntax: detectLanguage(this.currentText(), this.info?.language ?? "plaintext"),
         text: this.currentText(),
         selections: this.selections(),
         axelor: this.meta()
