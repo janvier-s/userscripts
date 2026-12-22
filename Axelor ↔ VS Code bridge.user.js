@@ -1,28 +1,56 @@
 // ==UserScript==
-// @name         Axelor ↔ VS Code bridge
+// @name         Axelor ↔ pont VS Code
 // @namespace    axelor-vscode-bridge
-// @version      0.2.1
+// @version      0.3.0
 // @description  Modifier les champs de code Axelor (éditeurs Monaco) dans VS Code. Nécessite l'extension VS Code compagnon "Axelor Bridge".
 // @license      MIT
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
-// @match        https://*.aos.pok.biz/*
-// @match        https://*.aos.pok.mobi/*
-// @match        https://aos.pok.biz/*
-// @match        https://aos.pok.mobi/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 //
-// Talks to the extension with the GhostText protocol; the extension is based on
-// GhostText for VS Code by Federico Brigante (MIT).
+// Ajoutez une ligne @match par site Axelor utilisé (par ex. https://axelor.entreprise.com/*),
+// ou une « correspondance utilisateur » dans les paramètres Tampermonkey du script.
+//
+// Dialogue avec l'extension via le protocole GhostText ; l'extension est basée sur
+// GhostText for VS Code de Federico Brigante (MIT).
 "use strict";
 (() => {
   var __defProp = Object.defineProperty;
   var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
   var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
-  // src/axelor.ts
+  // shared/rules.ts
+  function checkChange(previous, next) {
+    if (previous.trim() === "") {
+      return "apply";
+    }
+    if (next.trim() === "") {
+      return "block";
+    }
+    if (next.length * 2 < previous.length) {
+      return "confirm";
+    }
+    return "apply";
+  }
+  function withEol(text, eol) {
+    const lf = text.replaceAll("\r\n", "\n");
+    return eol === "\n" ? lf : lf.replaceAll("\n", "\r\n");
+  }
+  function sameText(a, b) {
+    return a === b || withEol(a, "\n") === withEol(b, "\n");
+  }
+  function textRevision(text) {
+    const normalized = withEol(text, "\n");
+    let checksum = 2166136261;
+    for (let i = 0; i < normalized.length; i++) {
+      checksum = Math.imul(checksum ^ normalized.charCodeAt(i), 16777619);
+    }
+    return checksum >>> 0;
+  }
+
+  // userscript/src/axelor.ts
   var TOOLBAR_ITEM = (name) => `[data-testid="item:${name}"]`;
   var TOOLBAR_BUTTON = 'button[data-testid="button"]';
   var TOOLBAR_ICONS = { edit: "edit", save: "save", more: "arrow_drop_down" };
@@ -35,20 +63,45 @@
   var EDITOR = ".monaco-editor[data-uri]";
   var FIELD_WRAPPER = '[data-testid^="field:"]';
   var READONLY_CLASS = "_readonly_";
+  var TOOLBAR_BUTTON_857 = '[class*="_toolbar_"] button';
+  var TOOLBAR_ROOT_ICONS = /* @__PURE__ */ new Set(["edit", "save", "arrow_drop_down"]);
+  var MENU_REFRESH_ITEM_857 = '[data-popper-placement] [role="menu"] button';
+  var MENU_REFRESH_LABEL = /^(rafra[iî]chir|actualiser|refresh)$/i;
+  var DIALOG_857 = '[data-dialog="true"]';
+  var DIALOG_BODY_857 = '[class*="modal-body"]';
+  var DIALOG_BUTTONS_857 = { confirm: '[class*="modal-footer"] button[class*="btn-primary"]', cancel: '[class*="modal-footer"] button[class*="btn-secondary"]' };
   function findEditors(root) {
     return [...root.querySelectorAll(EDITOR)];
   }
   function editorInfo(element) {
     const uri = element.dataset.uri;
     const wrapper = element.closest(FIELD_WRAPPER);
-    if (!uri || !wrapper) {
+    const container = element.closest("[data-mode-id]") ?? element.querySelector("[data-mode-id]");
+    if (!uri || !wrapper && !container) {
       return void 0;
     }
-    const field = wrapper.getAttribute("data-testid").slice("field:".length);
-    const container = element.closest("[data-mode-id]") ?? element.querySelector("[data-mode-id]");
+    const field = wrapper ? wrapper.getAttribute("data-testid").slice("field:".length) : "";
     const language = container?.getAttribute("data-mode-id") ?? "plaintext";
-    const readonly = (container?.className ?? "").includes(READONLY_CLASS);
+    const readonly = (container?.className ?? "").includes(READONLY_CLASS) || monacoReadonly(element);
     return { uri, field, language, readonly };
+  }
+  function monacoReadonly(element) {
+    const api2 = window.monaco?.editor;
+    const option = api2?.EditorOption?.readOnly;
+    if (option === void 0) {
+      return false;
+    }
+    const editor = api2?.getEditors?.().find((candidate) => candidate.getDomNode() === element);
+    return editor?.getOption(option) === true;
+  }
+  function matchField(record, text) {
+    if (text.trim() === "") {
+      return [];
+    }
+    return Object.keys(record).filter((key) => {
+      const value = record[key];
+      return typeof value === "string" && sameText(value, text);
+    });
   }
   var SCRIPT_LANGUAGES = { groovy: "groovy", js: "javascript", javascript: "javascript", sql: "sql" };
   function detectLanguage(text, monacoLanguage) {
@@ -108,13 +161,17 @@
     }
     return pending;
   }
-  async function fetchRecord(model, id, field) {
+  async function fetchRecordFields(model, id) {
     const response = await fetch(`/ws/rest/${model}/${id}`, { credentials: "same-origin", headers: jsonHeaders() });
     const body = await readJson(response);
     const record = body.data?.[0];
     if (!record) {
       throw new Error(`Fiche ${model}/${id} introuvable`);
     }
+    return record;
+  }
+  async function fetchRecord(model, id, field) {
+    const record = await fetchRecordFields(model, id);
     const text = record[field];
     return {
       version: Number(record.version ?? 0),
@@ -127,11 +184,14 @@
   var TOOLBAR_ANY = ["more", "refresh", "save", "edit"].map((name) => TOOLBAR_ITEM(name)).join(",");
   function toolbarRoot(editor) {
     for (let node = editor?.parentElement; node; node = node.parentElement) {
-      if (node.querySelector(TOOLBAR_ANY)) {
+      if (node.querySelector(TOOLBAR_ANY) || iconButtons(node).some((button) => TOOLBAR_ROOT_ICONS.has(button.textContent?.trim() ?? ""))) {
         return node;
       }
     }
     return document;
+  }
+  function iconButtons(root) {
+    return [...root.querySelectorAll(`${TOOLBAR_BUTTON}, ${TOOLBAR_BUTTON_857}`)];
   }
   function toolbarButton(name, root) {
     const item = root.querySelector(TOOLBAR_ITEM(name));
@@ -139,7 +199,14 @@
       return item.matches("button") ? item : item.querySelector("button") ?? item;
     }
     const icon = TOOLBAR_ICONS[name] ?? name;
-    return [...root.querySelectorAll(TOOLBAR_BUTTON)].find((button) => button.textContent?.trim() === icon);
+    return iconButtons(root).find((button) => button.textContent?.trim() === icon);
+  }
+  var staleMenuItems = /* @__PURE__ */ new Set();
+  function menuRefreshItems() {
+    return [...document.querySelectorAll(MENU_REFRESH_ITEM_857)].filter((item) => MENU_REFRESH_LABEL.test(item.textContent?.trim() ?? ""));
+  }
+  function refreshItem(root) {
+    return root.querySelector(TOOLBAR_ITEM("refresh")) ?? document.querySelector("[data-popper-placement] " + TOOLBAR_ITEM("refresh")) ?? menuRefreshItems().find((item) => !staleMenuItems.has(item));
   }
   function innerButton(item) {
     if (!item) {
@@ -149,10 +216,11 @@
   }
   function clickToolbar(icon, root = document) {
     if (icon === "refresh") {
-      let item = root.querySelector(TOOLBAR_ITEM("refresh"));
+      let item = root.querySelector(TOOLBAR_ITEM("refresh")) ?? void 0;
       if (!item) {
+        staleMenuItems = new Set(menuRefreshItems());
         toolbarButton(MORE_MENU_ITEM, root)?.click();
-        item = root.querySelector(TOOLBAR_ITEM("refresh")) ?? document.querySelector("[data-popper-placement] " + TOOLBAR_ITEM("refresh")) ?? null;
+        item = refreshItem(root);
       }
       innerButton(item)?.click();
       return Boolean(item);
@@ -168,12 +236,16 @@
     if (icon !== "refresh") {
       return false;
     }
-    const item = await waitFor(() => root.querySelector(TOOLBAR_ITEM("refresh")) ?? document.querySelector("[data-popper-placement] " + TOOLBAR_ITEM("refresh")) ?? void 0, timeout);
+    const item = await waitFor(() => refreshItem(root), timeout);
     innerButton(item)?.click();
     return Boolean(item);
   }
   function openDialogs() {
-    return [...document.querySelectorAll(DIALOG)];
+    const dialogs = [...document.querySelectorAll(DIALOG)];
+    return dialogs.length > 0 ? dialogs : [...document.querySelectorAll(DIALOG_857)];
+  }
+  function dialogButton(dialog, kind) {
+    return dialog.querySelector(kind === "confirm" ? DIALOG_CONFIRM : DIALOG_CANCEL) ?? dialog.querySelector(DIALOG_BUTTONS_857[kind]) ?? void 0;
   }
   function isConflictDialog(dialog) {
     return CONFLICT_PATTERN.test(dialog.textContent ?? "");
@@ -182,7 +254,7 @@
     return DISCARD_CHANGES_PATTERN.test(dialog.textContent ?? "");
   }
   function dialogText(dialog) {
-    const body = dialog.querySelector('[data-testid="body"]') ?? dialog;
+    const body = dialog.querySelector('[data-testid="body"]') ?? dialog.querySelector(DIALOG_BODY_857) ?? dialog;
     return (body.textContent ?? "").replaceAll(/\s+/g, " ").trim().slice(0, 120);
   }
   async function waitForVisible(check, timeout, { interval = 50, maxWait = 5 * 6e4 } = {}) {
@@ -227,7 +299,7 @@
     }
   }
 
-  // ../shared/protocol.ts
+  // shared/protocol.ts
   var isObj = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
   var isString = (value) => typeof value === "string";
   var isNumber = (value) => typeof value === "number";
@@ -237,8 +309,28 @@
   var isAxelorMeta = (value) => isObj(value) && isString(value.origin) && isString(value.model) && isNumber(value.id) && isString(value.field) && isNumber(value.version) && isString(value.language) && isString(value.recordName);
   var isTextMessage = (value) => isOptional(value.title, isString) && isOptional(value.url, isString) && isOptional(value.syntax, isString) && isString(value.text) && Array.isArray(value.selections) && value.selections.every(isSelection) && isOptional(value.axelor, isAxelorMeta);
   var SAVE_ERRORS = ["conflict", "readonly", "other"];
+  var coordinate = (n) => isNumber(n) && Number.isSafeInteger(n) && n >= 0;
+  var validModel = (name) => isString(name) && /^(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*$/.test(name);
+  var validItem = (item) => isObj(item) && isString(item.label) && ["kind", "insertText", "detail", "documentation", "filterText"].every((k) => isOptional(item[k], isString)) && ["snippet", "suggest"].every((k) => isOptional(item[k], isBoolean)) && ["start", "end"].every((k) => isOptional(item[k], coordinate));
   function isTypedMessage(value) {
     switch (value.type) {
+      case "assist":
+        if (!coordinate(value.id)) return false;
+        switch (value.op) {
+          case "complete":
+          case "hover":
+            return coordinate(value.revision) && coordinate(value.line) && coordinate(value.column) && value.line !== 0 && value.column !== 0;
+          case "models":
+            return true;
+          case "fields":
+            return validModel(value.model);
+          case "preview":
+            return validModel(value.model) && isString(value.key) && /^(?:[A-Za-z_]\w*)?$/.test(value.key);
+          default:
+            return false;
+        }
+      case "assisted":
+        return coordinate(value.id) && Array.isArray(value.items) && value.items.every(validItem) && isOptional(value.incomplete, isBoolean) && isOptional(value.failed, isBoolean);
       case "remoteVersion":
         return isNumber(value.version) && isString(value.updatedBy) && isString(value.updatedOn) && isString(value.serverText);
       case "saveResult":
@@ -275,28 +367,7 @@
     return isTextMessage(value) ? value : void 0;
   }
 
-  // ../shared/rules.ts
-  function checkChange(previous, next) {
-    if (previous.trim() === "") {
-      return "apply";
-    }
-    if (next.trim() === "") {
-      return "block";
-    }
-    if (next.length * 2 < previous.length) {
-      return "confirm";
-    }
-    return "apply";
-  }
-  function withEol(text, eol) {
-    const lf = text.replaceAll("\r\n", "\n");
-    return eol === "\n" ? lf : lf.replaceAll("\n", "\r\n");
-  }
-  function sameText(a, b) {
-    return a === b || withEol(a, "\n") === withEol(b, "\n");
-  }
-
-  // src/diagnostics.ts
+  // userscript/src/diagnostics.ts
   var ORIGIN_REJECTED_CODE = 4003;
   var NotBridgeError = class extends Error {
   };
@@ -339,9 +410,1241 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     }
   }
 
-  // src/log.ts
+  // userscript/src/engine.js
+  var GROOVY_LANG = "groovy";
+  var GROOVY_KEYWORDS = [
+    "abstract",
+    "as",
+    "assert",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "def",
+    "default",
+    "do",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "native",
+    "new",
+    "package",
+    "permits",
+    "private",
+    "protected",
+    "public",
+    "record",
+    "return",
+    "sealed",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "threadsafe",
+    "throw",
+    "throws",
+    "trait",
+    "transient",
+    "try",
+    "var",
+    "volatile",
+    "while",
+    "yield"
+  ];
+  var GROOVY_LITERALS = ["true", "false", "null"];
+  var GROOVY_TYPES = [
+    "boolean",
+    "byte",
+    "char",
+    "double",
+    "float",
+    "int",
+    "long",
+    "short",
+    "void"
+  ];
+  var attrs = [
+    [/\s+/, ""],
+    [/"/, "attribute.value", "dq"],
+    [/'/, "attribute.value", "sq"],
+    [/[\w:.-]+/, "attribute.name"],
+    [/=/, "delimiter"],
+    [/\/>/, "delimiter", "root"]
+  ];
+  var rules = {
+    root: [
+      [/<!--/, "comment", "comment"],
+      [/<!\[CDATA\[/, "delimiter.cdata", "plain"],
+      [/<script(?=[\s/>]|$)/, "tag", "script"],
+      [/<[!?\/]?[\w:.-]+/, "tag", "tag"],
+      [/&[\w#]+;/, "string.escape"],
+      [/[^<&]+/, ""]
+    ],
+    tag: [...attrs, [/\??>/, "delimiter", "root"]],
+    script: [
+      [/language\s*=\s*(?:"groovy"|'groovy')/, "attribute.value", "groovyTag"],
+      ...attrs,
+      [/>/, "delimiter", "other"]
+    ],
+    groovyTag: [...attrs, [/>/, "delimiter", "body"]],
+    body: [
+      [/<!\[CDATA\[/, "delimiter.cdata", "groovy"],
+      [/<!--/, "comment", "comment"],
+      [/<\/script\s*>/, "tag", "root"],
+      [/[^<]+/, ""]
+    ],
+    other: [
+      [/<!\[CDATA\[/, "delimiter.cdata", "plain"],
+      [/<!--/, "comment", "comment"],
+      [/<\/script\s*>/, "tag", "root"],
+      [/[^<]+/, ""]
+    ],
+    groovy: [[/\]\]>/, "delimiter.cdata", "body"]],
+    plain: [[/\]\]>/, "delimiter.cdata", "back"], [/[^\]]+/, "string"]],
+    comment: [[/-->/, "comment", "back"], [/[^-]+/, "comment"]],
+    dq: [[/"/, "attribute.value", "back"], [/[^"]+/, "attribute.value"]],
+    sq: [[/'/, "attribute.value", "back"], [/[^']+/, "attribute.value"]]
+  };
+  var nested = /* @__PURE__ */ new Set(["plain", "comment", "dq", "sq"]);
+  var tokenizer = {};
+  var scanners = {};
+  for (const [state, entries] of Object.entries(rules)) {
+    tokenizer[state] = entries.map(([re, token, to]) => {
+      if (!to) return [re, token];
+      const a = { token };
+      if (to === "back" || state === "groovy") a.next = "@pop";
+      else if (nested.has(to) || to === "groovy") a.next = "@" + to;
+      else a.switchTo = "@" + to;
+      if (to === "groovy") a.nextEmbedded = GROOVY_LANG;
+      if (state === "groovy") a.nextEmbedded = "@pop";
+      return [re, a];
+    });
+    scanners[state] = entries.map(([re, , to]) => [new RegExp(re.source, "iy"), to]);
+  }
+  var indexes = /* @__PURE__ */ new WeakMap();
+  function scan(text, input) {
+    let [state, parent] = input.split(":");
+    let pos = 0, found = false;
+    const marks = [[0, state]];
+    while (pos < text.length) {
+      if (state === "groovy") {
+        const start = pos;
+        pos = text.indexOf("]]>", pos);
+        if (!found && /\S/.test(text.slice(start, pos < 0 ? text.length : pos))) found = true;
+        if (pos < 0) break;
+      }
+      let matched = false;
+      for (const [re, to] of scanners[state]) {
+        re.lastIndex = pos;
+        if (!re.test(text)) continue;
+        if (state === "body" && !to && /\S/.test(text.slice(pos, re.lastIndex))) found = true;
+        pos = re.lastIndex;
+        matched = true;
+        if (to) {
+          if (nested.has(to)) parent = state;
+          if (to === "back") {
+            state = parent;
+            parent = "";
+          } else state = to;
+          marks.push([pos, state]);
+        }
+        break;
+      }
+      if (!matched) pos++;
+    }
+    return { input, end: parent ? state + ":" + parent : state, marks, found };
+  }
+  function index(model) {
+    let idx = indexes.get(model);
+    if (!idx) {
+      idx = { rows: [], first: 1, last: Infinity, count: 0 };
+      indexes.set(model, idx);
+    }
+    if (!idx.first) return idx;
+    const n = model.getLineCount();
+    if (idx.rows.length > n) {
+      for (const old of idx.rows.splice(n)) if (old?.found) idx.count--;
+    }
+    for (let i = idx.first - 1; i < n; i++) {
+      const input = idx.rows[i - 1]?.end || "root";
+      const old = idx.rows[i];
+      if (i + 1 > idx.last && old?.input === input) break;
+      const row = scan(model.getLineContent(i + 1), input);
+      idx.count += Number(row.found) - Number(old?.found || false);
+      idx.rows[i] = row;
+    }
+    idx.first = idx.last = 0;
+    return idx;
+  }
+  function context(model, p) {
+    if (model.getLanguageId() === GROOVY_LANG) return "groovy";
+    const row = index(model).rows[p.lineNumber - 1];
+    let state = "root";
+    for (const [offset, s] of row.marks) {
+      if (offset >= p.column) break;
+      state = s;
+    }
+    return state;
+  }
+  var GROOVY_SNIPPETS = [
+    ["if", "if (${1:condition}) {\n	${2}\n}"],
+    ["ife", "if (${1:condition}) {\n	${2}\n} else {\n	${3}\n}"],
+    ["for", "for (${1:item} in ${2:collection}) {\n	${3}\n}"],
+    ["each", "${1:collection}.each { ${2:item} ->\n	${3}\n}"],
+    ["def", "def ${1:name} = ${2:value}"],
+    ["closure", "{ ${1:args} ->\n	${2}\n}"],
+    ["try", "try {\n	${1}\n} catch (${2:Exception} e) {\n	${3}\n}"],
+    ["switch", "switch (${1:value}) {\n	case ${2}:\n		${3}\n		break\n	default:\n		${4}\n}"],
+    ["repoFind", "__repo__(#1).find(#2)"],
+    ["repoOne", '__repo__(#1).all().filter("self.#2 = ?", #3).fetchOne()'],
+    ["repoList", '__repo__(#1).all().filter("self.#2 = ?", #3).fetch(#4)'],
+    ["repoCount", "__repo__(#1).all().count()"],
+    ["currentUser", "$request.getUser()"],
+    ["collect", "#1.collect { #2 -> #0 }"],
+    ["findAll", "#1.findAll { #2 -> #0 }"],
+    ["guard", "if (!(#1)) return"],
+    ["log", 'log.info("#1")'],
+    ["query", '$em.createQuery("#1").getResultList()'],
+    ["nativeSelect", '$em.createNativeQuery("SELECT #1 FROM #2 WHERE #3 = :param").setParameter("param", #4).getResultList()'],
+    ["nativeUpdate", '$em.createNativeQuery("UPDATE #1 SET #2 = :val WHERE #3 = :crit").setParameter("val", #4).setParameter("crit", #5).executeUpdate()'],
+    ["find", "$em.find(#1.class, #2)"],
+    ["save", "$em.merge(#1)"],
+    ["remove", "$em.remove(#1)"],
+    ["setValue", '$response.setValue("#1", #2)'],
+    ["setAttr", '$response.setAttr("#1", "#2", #3)'],
+    ["error", '$response.setError("#1")'],
+    ["notify", '$response.setNotify("#1")']
+  ];
+  var xmlSnippets = [
+    ["action-script", '<action-script name="#1">\n	<script language="groovy"><![CDATA[\n		#0\n	]]><\/script>\n</action-script>'],
+    ["action-group", '<action-group name="#1">\n	<action name="#2"/>\n</action-group>'],
+    ["action-attrs", '<action-attrs name="#1">\n	<attribute name="#2" for="#3" expr="#4"/>\n</action-attrs>'],
+    ["action-record", '<action-record name="#1" model="#2">\n	<field name="#3" expr="#4"/>\n</action-record>'],
+    ["action-view", '<action-view name="#1" title="#2" model="#3">\n	<view type="grid" name="#4"/>\n	<view type="form" name="#5"/>\n</action-view>'],
+    ["action-condition", '<action-condition name="#1">\n	<check field="#2" error="#3"/>\n</action-condition>'],
+    ["cdata", "<![CDATA[\n	#0\n]]>"],
+    ["context", '<context name="#1" expr="#2"/>'],
+    ["attribute", '<attribute name="#1" for="#2" expr="#3"/>']
+  ];
+  var help = {
+    $request: "Requête du script et contexte du formulaire.",
+    $response: "Réponse du script envoyée au formulaire.",
+    $em: 'Gestionnaire JPA. Nécessite transactional="true" dans un script Axelor.',
+    $json: "Dépôt des enregistrements JSON.",
+    log: "Journal, si une variable log est définie dans le contexte."
+  };
+  var methods = {
+    $response: [
+      ["setValue", '"#1", #2', "Modifie la valeur d’un champ."],
+      ["setValues", "#1", "Applique plusieurs valeurs au formulaire."],
+      ["setAttr", '"#1", "#2", #3', "Modifie un attribut du champ."],
+      ["setError", '"#1"', "Affiche une erreur."],
+      ["setInfo", '"#1"', "Affiche une information."],
+      ["setNotify", '"#1"', "Affiche une notification."],
+      ["setAlert", '"#1"', "Affiche une alerte."],
+      ["setReload", "#1", "Demande le rechargement si vrai."],
+      ["setColor", '"#1", "#2"', "Définit la couleur du champ."],
+      ["setHidden", '"#1", #2', "Masque le champ si vrai."],
+      ["setReadonly", '"#1", #2', "Passe le champ en lecture seule si vrai."],
+      ["setRequired", '"#1", #2', "Rend le champ obligatoire si vrai."]
+    ],
+    $request: [
+      ["getContext", "", "Renvoie le contexte du formulaire."],
+      ["getUser", "", "Renvoie l’utilisateur connecté."],
+      ["getModel", "", "Renvoie le nom du modèle."],
+      ["getData", "", "Renvoie les données de la requête."],
+      ["getAction", "", "Renvoie le nom de l’action."]
+    ],
+    $em: [
+      ["find", "#1.class, #2", "Recherche une entité par classe et identifiant."],
+      ["createQuery", '"#1"', "Prépare une requête JPQL."],
+      ["createNativeQuery", '"#1"', "Prépare une requête SQL native."],
+      ["persist", "#1", "Rend une nouvelle entité persistante."],
+      ["merge", "#1", "Renvoie une copie gérée de l’entité."],
+      ["remove", "#1", "Supprime une entité gérée."],
+      ["flush", "", "Synchronise les modifications avec la base."]
+    ]
+  };
+  var alt = false;
+  async function userHover(contents, token) {
+    const controller = new AbortController();
+    const sub = token?.onCancellationRequested?.(() => controller.abort());
+    try {
+      const { user } = await api("public/app/info", null, controller.signal);
+      if (token?.isCancellationRequested || !alt) return { contents };
+      if (!user?.login) throw Error("Aucun utilisateur connecté.");
+      const text = [user.name, user.login, user.id].filter((x) => x != null).join(" · ").replace(/[\x60\r\n]/g, " ").slice(0, 200);
+      contents.push({ value: "Session Axelor  \n`" + text + "`", isTrusted: false });
+    } catch {
+      if (alt && !token?.isCancellationRequested) contents.push({ value: "Session indisponible." });
+    } finally {
+      sub?.dispose();
+    }
+    return { contents };
+  }
+  var USER = "com.axelor.auth.db.User";
+  var simple = (name) => name.split(".").pop();
+  var catalog = /* @__PURE__ */ new Map();
+  var ttl = 12e4;
+  function clearCatalog() {
+    catalog.clear();
+  }
+  async function api(path, body, signal) {
+    const headers = { Accept: "application/json" };
+    if (body) {
+      const csrf = document.cookie.match(/(?:^|;\s*)CSRF-TOKEN=([^;]*)/)?.[1] || "";
+      headers["X-CSRF-Token"] = decodeURIComponent(csrf);
+      headers["Content-Type"] = "application/json";
+    }
+    const timeout = new AbortController();
+    const abort = () => timeout.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 12e3);
+    try {
+      const res = await fetch(new URL("ws/" + path, new URL(".", location.href)), {
+        method: body ? "POST" : "GET",
+        credentials: "same-origin",
+        mode: "same-origin",
+        cache: "no-store",
+        headers,
+        body: body ? JSON.stringify(body) : void 0,
+        signal: timeout.signal
+      });
+      if (res.status === 401 || res.status === 403) clearCatalog();
+      if (res.status === 403) throw Error("Accès refusé par Axelor.");
+      if (res.status === 401 || !res.headers.get("content-type")?.includes("json"))
+        throw Error("Session indisponible. Reconnectez-vous à Axelor.");
+      if (!res.ok) throw Error("Erreur Axelor (" + res.status + ").");
+      const j = await res.json();
+      if (path !== "public/app/info" && j.status !== 0) throw Error("Axelor a refusé la demande.");
+      return j;
+    } catch (e) {
+      if (e.name === "AbortError") throw Error("Délai dépassé ou demande annulée.");
+      if (e instanceof TypeError || e instanceof SyntaxError) throw Error("Réponse Axelor indisponible.");
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+  function cached(key, load) {
+    const old = catalog.get(key);
+    if (old?.until > Date.now()) return old.promise;
+    const entry = { until: Date.now() + ttl };
+    entry.promise = load().catch((e) => {
+      if (catalog.get(key) === entry) catalog.delete(key);
+      throw e;
+    });
+    if (catalog.size >= 80) catalog.delete(catalog.keys().next().value);
+    catalog.set(key, entry);
+    return entry.promise;
+  }
+  function models2() {
+    return cached("models", async () => {
+      const { data } = await api("meta/models");
+      if (!Array.isArray(data)) throw Error("Catalogue des modèles indisponible.");
+      return [...new Set(data.filter((n) => typeof n === "string" && /^(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*$/.test(n)))];
+    });
+  }
+  function resolveModel2(names, raw) {
+    const name = raw.replace(/\.class$/, "");
+    if (names.includes(name)) return name;
+    const matches = names.filter((n) => simple(n) === name);
+    return matches.length === 1 ? matches[0] : null;
+  }
+  async function fields(name) {
+    const names = await models2();
+    const model = resolveModel2(names, name);
+    if (!model) return [];
+    return cached(model, async () => {
+      const { data } = await api("meta/fields/" + encodeURIComponent(model));
+      if (!Array.isArray(data?.fields)) throw Error("Champs indisponibles pour ce modèle.");
+      return data.fields.filter((f) => f && typeof f.name === "string" && /^[a-zA-Z_]\w*$/.test(f.name) && !f.password && !f.encrypted && !f.hidden && !f.sensitive && !/password|passwd|secret|token|apikey|privatekey|credential|salt|authentication/i.test(f.name.replaceAll("_", ""))).map((f) => ({
+        name: f.name,
+        type: String(f.type || "").toUpperCase().replace(/[- ]/g, "_"),
+        label: String(f.title || f.name),
+        target: typeof f.target === "string" ? f.target : null,
+        options: Array.isArray(f.selectionList) ? f.selectionList.filter((o) => o && o.value != null).map((o) => ({ value: o.value, title: String(o.title || o.value) })) : [],
+        protected: !!(f.readonly || f.readOnly || f.virtual || f.transient || f.name === "id" || f.name === "version"),
+        virtual: !!(f.virtual || f.transient),
+        primary: !!f.nameColumn,
+        large: !!(f.large || f.json || f.virtual)
+      }));
+    });
+  }
+  async function previewFields(name) {
+    return (await fields(name)).filter((f) => f.name !== "id" && !f.large && !f.target && /^(STRING|BOOLEAN|INTEGER|LONG|DOUBLE|DECIMAL|DATE|TIME|DATETIME|ENUM)$/.test(f.type));
+  }
+  async function previewRows(name, key, raw = "", offset = 0, signal) {
+    if (!(await models2()).includes(name) || key && !(await previewFields(name)).some((f) => f.name === key)) {
+      throw Error("Modèle ou champ inaccessible.");
+    }
+    const names = key ? ["id", key] : ["id"];
+    const data = raw ? { _domain: "self.id = :axpId", _domainContext: { axpId: Number(raw) } } : {};
+    const result = await api("rest/" + encodeURIComponent(name) + "/search", {
+      fields: names,
+      limit: raw ? 1 : 10,
+      offset,
+      sortBy: ["id"],
+      data
+    }, signal);
+    if (!Array.isArray(result.data ?? [])) throw Error("Format de résultat inattendu.");
+    const rows = (result.data || []).slice(0, 10).filter((r) => r && (!raw || String(r.id) === raw));
+    const scalar = (value) => ["number", "string", "boolean"].includes(typeof value) ? String(value).slice(0, 240) : "–";
+    return { names, total: result.total, rows: rows.map((r) => names.map((k) => scalar(r[k]))) };
+  }
+  var variables = {
+    __user__: "Utilisateur connecté. Dans un action-script, utilisez $request.getUser().",
+    __id__: "Identifiant courant, si le contexte le fournit.",
+    __ids__: "Identifiants sélectionnés dans le contexte.",
+    __this__: "Enregistrement du formulaire avec les modifications en cours.",
+    __self__: "Référence persistante de l’enregistrement courant, si disponible.",
+    __parent__: "Contexte du formulaire parent.",
+    __ref__: "Première référence du contexte de recherche, si disponible.",
+    __date__: "Date locale du serveur (LocalDate).",
+    __time__: "Date et heure locales du serveur (LocalDateTime).",
+    __datetime__: "Date et heure avec fuseau (ZonedDateTime).",
+    __config__: "Configuration accessible dans ce contexte."
+  };
+  var repoHint = "Dépôt JPA du modèle. Utilisez find(id) pour un enregistrement ou all() pour préparer une requête.";
+  var previewHint = "Ouvrez « Aperçu des données » dans la barre pour consulter les valeurs autorisées.";
+  var contexts = /* @__PURE__ */ new WeakMap();
+  var recent = /* @__PURE__ */ new WeakMap();
+  function beforeCursor(model, p, left) {
+    let entry = recent.get(model);
+    if (!entry || entry.line !== p.lineNumber) {
+      const lines = [];
+      let size = 0;
+      for (let i = p.lineNumber - 1; i >= Math.max(1, p.lineNumber - 250) && size < 32768; i--) {
+        const part = model.getLineContent(i).slice(-32768);
+        lines.push(part);
+        size += part.length + 1;
+      }
+      entry = { line: p.lineNumber, text: lines.length ? lines.reverse().join("\n") + "\n" : "" };
+      recent.set(model, entry);
+    }
+    return (entry.text + left).slice(-32768);
+  }
+  var repositories = [
+    ["find", "Long id", "T", "Recherche par identifiant. Renvoie null si la fiche est absente."],
+    ["findByIds", "List<Long> ids", "List<T>", "Recherche plusieurs fiches par leurs identifiants."],
+    ["all", "", "Query<T>", "Prépare une requête sur ce modèle."],
+    ["create", "Map valeurs", "T", "Construit une fiche à partir des valeurs fournies."],
+    ["copy", "T fiche, boolean profond", "T", "Copie la fiche. Le second argument active la copie profonde."],
+    ["save", "T fiche", "T", "Enregistre la fiche si le script est exécuté."],
+    ["merge", "T fiche", "T", "Fusionne les changements et renvoie la fiche gérée."],
+    ["persist", "T fiche", "void", "Rend une nouvelle fiche persistante."],
+    ["refresh", "T fiche", "void", "Recharge la fiche et écrase ses modifications locales."],
+    ["flush", "", "void", "Synchronise les modifications en attente avec la base."],
+    ["remove", "T fiche", "void", "Supprime cette fiche si le script est exécuté."]
+  ];
+  var queries = [
+    ["filter", "String condition, Object... valeurs", "Query<T>", "Filtre paramétré sur les champs de self.", 'filter("self.#1 = ?", #2)'],
+    ["order", "String tri", "Query<T>", "Trie par champ. Préfixez le nom par - pour inverser le tri.", 'order("#1")'],
+    ["bind", "String nom, Object valeur", "Query<T>", "Affecte un paramètre nommé du filtre.", 'bind("#1", #2)'],
+    ["select", "String... champs", "Selector", "Choisit les colonnes à lire.", 'select("#1")'],
+    ["fetchOne", "[int décalage]", "T", "Renvoie le premier résultat ou null.", "fetchOne()"],
+    ["fetch", "[int limite, int décalage]", "List<T>", "Lit les résultats avec une limite et un décalage facultatifs.", "fetch(#1)"],
+    ["fetchStream", "[int limite]", "Stream<T>", "Ouvre un flux de résultats à fermer après utilisation."],
+    ["count", "", "long", "Compte les résultats."],
+    ["update", "String champ, Object valeur", "int", "Modifie les fiches ciblées et renvoie le nombre de fiches affectées.", 'update("#1", #2)'],
+    ["readOnly", "", "Query<T>", "Active la lecture seule pour les résultats."],
+    ["cacheable", "", "Query<T>", "Autorise la mise en cache des résultats."],
+    ["autoFlush", "boolean actif", "Query<T>", "Règle la synchronisation automatique avant lecture."],
+    ["translate", "[boolean actif]", "Query<T>", "Active ou désactive la traduction des résultats.", "translate()"]
+  ];
+  var collections = [
+    ["size", "", "int", "Compte les éléments."],
+    ["isEmpty", "", "boolean", "Teste si la collection est vide."],
+    ["contains", "T élément", "boolean", "Teste la présence de cet élément."],
+    ["first", "", "T", "Lit le premier élément. La collection doit être non vide."],
+    ["last", "", "T", "Lit le dernier élément. La collection doit être non vide."],
+    ["each", "Closure traitement", "C", "Parcourt les éléments et renvoie la collection initiale.", "each { #1 -> #2 }"],
+    ["eachWithIndex", "Closure traitement", "C", "Parcourt les éléments avec leur indice.", "eachWithIndex { #1, #2 -> #3 }"],
+    ["collect", "Closure transformation", "List<?>", "Transforme chaque élément.", "collect { #1 -> #2 }"],
+    ["find", "Closure condition", "T", "Cherche le premier élément correspondant ou renvoie null.", "find { #1 -> #2 }"],
+    ["findAll", "Closure condition", "C", "Garde les éléments qui vérifient la condition.", "findAll { #1 -> #2 }"],
+    ["any", "Closure condition", "boolean", "Teste si au moins un élément convient.", "any { #1 -> #2 }"],
+    ["every", "Closure condition", "boolean", "Teste si tous les éléments conviennent.", "every { #1 -> #2 }"]
+  ];
+  var lists = [...collections, ["get", "int indice", "T", "Lit un élément par son indice à partir de zéro."]];
+  var numeric = [
+    ["intValue", "", "int", "Convertit en entier."],
+    ["longValue", "", "long", "Convertit en entier long."],
+    ["doubleValue", "", "double", "Convertit en nombre à virgule flottante."],
+    ["abs", "", "T", "Renvoie la valeur absolue."]
+  ];
+  var dates = [
+    ["getYear", "", "int", "Lit l’année."],
+    ["getMonthValue", "", "int", "Lit le mois de 1 à 12."],
+    ["getDayOfMonth", "", "int", "Lit le jour du mois."],
+    ["getDayOfWeek", "", "DayOfWeek", "Lit le jour de la semaine."],
+    ...["Days", "Months", "Years"].flatMap((unit, i) => ["plus", "minus"].map((op, j) => [op + unit, "long nombre", "T", (j ? "Retire" : "Ajoute") + " un nombre de " + ["jours", "mois", "années"][i] + "."])),
+    ["isBefore", "T autre", "boolean", "Teste si cette date précède l’autre."],
+    ["isAfter", "T autre", "boolean", "Teste si cette date suit l’autre."],
+    ["format", "DateTimeFormatter format", "String", "Formate la date."]
+  ];
+  var times = [
+    ["plusHours", "long heures", "T", "Ajoute des heures."],
+    ["plusMinutes", "long minutes", "T", "Ajoute des minutes."],
+    ["getHour", "", "int", "Lit l’heure."],
+    ["getMinute", "", "int", "Lit les minutes."]
+  ];
+  var dateTimes = [...dates, ...times, ["toLocalDate", "", "LocalDate", "Extrait la date."], ["toLocalTime", "", "LocalTime", "Extrait l’heure."]];
+  var scalars = new Map(Object.entries({
+    String: [
+      ["trim", "", "String", "Retire les espaces aux extrémités."],
+      ["toUpperCase", "", "String", "Convertit en majuscules."],
+      ["toLowerCase", "", "String", "Convertit en minuscules."],
+      ["length", "", "int", "Compte les unités de texte UTF-16."],
+      ["isEmpty", "", "boolean", "Teste si le texte est vide."],
+      ["isBlank", "", "boolean", "Teste si le texte est vide ou ne contient que des espaces."],
+      ["contains", "CharSequence texte", "boolean", "Recherche un fragment."],
+      ["startsWith", "String préfixe", "boolean", "Teste le début du texte."],
+      ["endsWith", "String suffixe", "boolean", "Teste la fin du texte."],
+      ["substring", "int début, int fin", "String", "Extrait le texte entre ces indices, fin exclue."],
+      ["replace", "String ancien, String nouveau", "String", "Remplace les occurrences du texte."],
+      ["equalsIgnoreCase", "String autre", "boolean", "Compare sans tenir compte de la casse."]
+    ],
+    BigDecimal: [
+      ...numeric,
+      ["add", "BigDecimal valeur", "BigDecimal", "Additionne deux nombres."],
+      ["subtract", "BigDecimal valeur", "BigDecimal", "Soustrait la valeur."],
+      ["multiply", "BigDecimal facteur", "BigDecimal", "Multiplie par le facteur."],
+      ["divide", "BigDecimal diviseur, int échelle, RoundingMode arrondi", "BigDecimal", "Divise avec une précision et un arrondi explicites."],
+      ["setScale", "int échelle, RoundingMode arrondi", "BigDecimal", "Règle le nombre de décimales."],
+      ["compareTo", "BigDecimal autre", "int", "Renvoie un entier négatif, nul ou positif selon la comparaison."],
+      ["toPlainString", "", "String", "Écrit le nombre sans exposant."]
+    ],
+    Integer: numeric,
+    Long: numeric,
+    Double: numeric,
+    Float: numeric,
+    BigInteger: numeric,
+    Boolean: [["booleanValue", "", "boolean", "Lit le booléen."]],
+    LocalDate: dates,
+    LocalTime: times,
+    LocalDateTime: dateTimes,
+    ZonedDateTime: dateTimes
+  }));
+  var common = [
+    ["toString", "", "String", "Renvoie une représentation textuelle."],
+    ["equals", "Object autre", "boolean", "Teste l’égalité avec un autre objet."]
+  ];
+  var fieldTypes = {
+    STRING: "String",
+    TEXT: "String",
+    LONG: "Long",
+    INTEGER: "Integer",
+    DOUBLE: "Double",
+    DECIMAL: "BigDecimal",
+    BOOLEAN: "Boolean",
+    DATE: "LocalDate",
+    TIME: "LocalTime",
+    DATETIME: "LocalDateTime"
+  };
+  var boxed = { int: "Integer", long: "Long", double: "Double", boolean: "Boolean", float: "Float" };
+  var upperFirst = (s) => s[0].toUpperCase() + s.slice(1);
+  var isMany = (f) => /_TO_MANY$/.test(f.type);
+  function fieldType(f) {
+    if (!f.target) return fieldTypes[f.type] || f.type || "Object";
+    const name = simple(f.target);
+    return isMany(f) ? (f.type === "MANY_TO_MANY" ? "Set" : "List") + "<" + name + ">" : name;
+  }
+  function analyse(source, chosen) {
+    let env = /* @__PURE__ */ new Map(), current = chosen;
+    const blocks = [], calls = [];
+    let line = [], quote = null, comment = false;
+    const type = (kind, name) => name ? { kind, name, path: [] } : null;
+    const classOf = (args) => {
+      const name = args.filter((x) => typeof x === "string").join("").replace(/\.class$/, "");
+      return /^(?:[a-zA-Z_]\w*\.)*[A-Z]\w*$/.test(name) ? name : "";
+    };
+    function element(t) {
+      if (t?.kind === "list" || t?.kind === "set" || t?.path?.length) return { ...t, path: [...t.path, { index: true }] };
+      return null;
+    }
+    function infer(parts) {
+      let i = 0;
+      for (let n = 0; n < parts.length; n++) {
+        if (["=", ",", "return", "->", "in", ";", ":"].includes(parts[n])) i = n + 1;
+      }
+      const root = parts[i++], args = parts[i]?.args;
+      let t = env.get(root);
+      if (root?.literal != null) t = type("record", "String");
+      else if (root === "new" && /^[A-Z]\w*$/.test(parts[i]) && parts[i + 1]?.args) {
+        t = type("record", parts[i]);
+        i += 2;
+      } else if (root === "__repo__" && args) {
+        t = type("repo", classOf(args));
+        i++;
+      } else if (root === "__user__") t = type("record", USER);
+      else if (["__this__", "__self__", "self"].includes(root)) t = type("record", current);
+      else if (root === "$request") t = type("request", USER);
+      else if (root === "$em") t = type("em", USER);
+      else if (root === "Query" || root === "JPA") t = type("factory", USER);
+      else if (root === "context") t = type("context", current || "?");
+      while (t && i < parts.length) {
+        if (t.path.length >= 48) return null;
+        const dot2 = parts[i++];
+        if (dot2?.index) {
+          t = element(t);
+          continue;
+        }
+        if (dot2 !== ".") return null;
+        const key = parts[i++], call = parts[i]?.args;
+        if (call) i++;
+        if (t.kind === "request") {
+          if (["getUser", "user"].includes(key)) t = type("record", USER);
+          else if (["getContext", "context"].includes(key)) t = type("context", current || "?");
+          else return null;
+        } else if (t.kind === "context" && key === "asType" && call) {
+          t = type("record", classOf(call));
+        } else if (t.kind === "factory" && ["of", "all"].includes(key) && call) {
+          t = type("query", classOf(call));
+        } else if (t.kind === "em" && key === "find" && call) {
+          t = type("record", classOf(call.slice(0, call.indexOf(","))));
+        } else if (t.kind === "repo" && call) {
+          const returns = repositories.find((row) => row[0] === key)?.[2];
+          if (!returns || returns === "void") return null;
+          t = { ...t, kind: returns === "Query<T>" ? "query" : returns === "List<T>" ? "list" : "record" };
+        } else if (t.kind === "query" && call) {
+          if (key === "filter") t = { ...t, filter: call[0]?.literal || "" };
+          else if (key === "bind") t = { ...t, bound: [...t.bound || [], call[0]?.literal] };
+          else if (key === "fetchOne") t = { ...t, kind: "record" };
+          else if (key === "fetch") t = { ...t, kind: "list" };
+          else if (key === "select") t = { ...t, kind: "selector" };
+          else if (key === "count" || key === "update") t = type("record", key === "count" ? "Long" : "Integer");
+          else if (!["order", "readOnly", "cacheable", "translate", "autoFlush"].includes(key)) return null;
+        } else if (["record", "context", "list", "set"].includes(t.kind) && typeof key === "string") {
+          t = { ...t, path: [...t.path, call ? { method: key, empty: !call.length } : key] };
+        } else return null;
+      }
+      return t;
+    }
+    function assign() {
+      const eq = line.indexOf("=");
+      const n = eq < 0 ? line.length : eq;
+      const variable = line[n - 1];
+      let declared = null;
+      if (typeof variable === "string" && /^[a-zA-Z_$][\w$]*$/.test(variable)) {
+        if (n === 2 && typeof line[0] === "string" && (/^[A-Z]\w*$/.test(line[0]) || Object.hasOwn(boxed, line[0])))
+          declared = type("record", boxed[line[0]] || line[0]);
+        else if (n === 5 && ["List", "Set"].includes(line[0]) && line[1] === "<" && line[3] === ">" && typeof line[2] === "string")
+          declared = type(line[0].toLowerCase(), line[2]);
+      }
+      if (eq < 0 && declared) env.set(variable, declared);
+      else if (eq > 0 && typeof variable === "string") {
+        const rhs = line.slice(eq + 1);
+        const t = declared && scalars.has(declared.name) && declared.kind === "record" ? declared : infer(rhs) || declared;
+        if (t && !chosen && rhs[0] === "$request" && rhs.includes("asType") && t.kind === "record" && !t.path.length) current = t.name;
+        env.set(variable, t);
+      } else if (env.get(line[0])?.kind === "query") {
+        const t = infer(line);
+        if (t?.kind === "query") env.set(line[0], t);
+      }
+      line = [];
+    }
+    function enter() {
+      let item, key = "it";
+      const loop = line.at(-1)?.args;
+      if (line[0] === "for" && loop && loop.includes("in")) {
+        const n = loop.indexOf("in");
+        key = loop[n - 1];
+        item = element(infer(loop.slice(n + 1)));
+      } else if (["each", "eachWithIndex", "collect", "findAll", "find", "any", "every"].includes(line.at(-1))) {
+        item = element(infer(line.slice(0, -2)));
+      }
+      blocks.push({ env, current, item, head: line });
+      env = new Map(env);
+      if (item) env.set(key, item);
+      line = [];
+    }
+    for (let i = 0; i < source.length; ) {
+      const c = source[i], pair = source.slice(i, i + 2);
+      if (pair === "//" || pair === "/*") {
+        const end = source.indexOf(pair === "//" ? "\n" : "*/", i + 2);
+        if (end < 0) {
+          comment = true;
+          break;
+        }
+        i = pair === "//" ? end : end + 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        const delim = source.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+        i += delim.length;
+        const from = i;
+        while (i < source.length && !source.startsWith(delim, i)) i += source[i] === "\\" ? 2 : 1;
+        const literal = source.slice(from, i);
+        if (i >= source.length) {
+          quote = literal;
+          break;
+        }
+        line.push({ literal });
+        i += delim.length;
+        continue;
+      }
+      if (c === "(" || c === "[") {
+        calls.push({ head: line, bracket: c });
+        line = [];
+        i++;
+        continue;
+      }
+      if (c === ")" || c === "]") {
+        const group = calls.pop();
+        if (group) {
+          const args = line;
+          line = group.head;
+          line.push(group.bracket === "(" ? { args } : { index: args });
+        }
+        i++;
+        continue;
+      }
+      if (c === "{") {
+        enter();
+        i++;
+        continue;
+      }
+      if (c === "}") {
+        const scope = blocks.pop();
+        if (scope) {
+          env = scope.env;
+          current = scope.current;
+        }
+        line = scope?.item && scope.head[0] !== "for" ? [...scope.head, { args: ["closure"] }] : [];
+        i++;
+        continue;
+      }
+      if (pair === "->") {
+        const scope = blocks.at(-1);
+        if (scope) {
+          env = new Map(scope.env);
+          const key = line[line.includes(",") ? line.indexOf(",") - 1 : line.length - 1];
+          if (key) env.set(key, scope.item);
+        }
+        line = [];
+        i += 2;
+        continue;
+      }
+      if (c === ";" || c === "\n") {
+        if (!calls.length && line.length && (c === ";" || ![".", "="].includes(line.at(-1)) && !/^\s*\??\./.test(source.slice(i + 1, i + 130)))) assign();
+        i++;
+        continue;
+      }
+      if (/\s/.test(c)) {
+        i++;
+        continue;
+      }
+      if (pair === "?." || pair === "*.") {
+        line.push(".");
+        i += 2;
+        continue;
+      }
+      if (/[\w$]/.test(c)) {
+        const start = i++;
+        while (i < source.length && /[\w$]/.test(source[i])) i++;
+        line.push(source.slice(start, i));
+      } else {
+        line.push(c);
+        i++;
+      }
+    }
+    const head = calls.at(-1)?.head || [];
+    const dot = line.at(-1) === "." ? line.length - 1 : line.length - 2;
+    return {
+      quote,
+      comment,
+      current,
+      env,
+      method: head.at(-1),
+      owner: head.at(-3),
+      arg: line.filter((v) => v === ",").length,
+      first: line[0]?.literal,
+      receiver: head.at(-2) === "." ? infer(head.slice(0, -2)) : null,
+      target: line[dot] === "." ? infer(line.slice(0, dot)) : null
+    };
+  }
+  function xmlScope(source, model, p) {
+    const stack = [];
+    const tags = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<(\/?)([\w:.-]+)((?:[^<>"']|"[^"]*"|'[^']*')*)(?:"([^"]*)$|'([^']*)$|(>)|$)/g;
+    for (const match of source.matchAll(tags)) {
+      if (!match[2]) continue;
+      const name = match[2].split(":").pop().toLowerCase();
+      if (match[1]) {
+        const i = stack.map((t) => t.name).lastIndexOf(name);
+        if (i >= 0) stack.length = i;
+        continue;
+      }
+      const attrs2 = /* @__PURE__ */ Object.create(null);
+      let text = match[3];
+      if (!match[6] && (match[4] != null || match[5] != null)) {
+        const quote = match[4] != null ? '"' : "'";
+        let rest = model.getLineContent(p.lineNumber).slice(p.column - 1);
+        for (let n = p.lineNumber + 1; n <= Math.min(model.getLineCount(), p.lineNumber + 12) && !/[<>]/.test(rest); n++)
+          rest += "\n" + model.getLineContent(n);
+        const end = rest.indexOf(quote);
+        if (end >= 0 && !rest.slice(0, end).includes("<"))
+          text += '"" ' + rest.slice(end + 1).split(/[<>]/, 1)[0];
+      }
+      for (const a of text.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs2[a[1]] = a[2] ?? a[3];
+      if (!match[6]) {
+        const attr = match[3].match(/([\w:.-]+)\s*=\s*$/)?.[1];
+        return { stack, name, attrs: attrs2, attr, value: match[4] ?? match[5] ?? "" };
+      }
+      if (!/\/\s*$/.test(match[3])) stack.push({ name, attrs: attrs2 });
+    }
+    return { stack, name: stack.at(-1)?.name, attrs: stack.at(-1)?.attrs || {} };
+  }
+  var ATTRS = {
+    hidden: "Masquer le champ",
+    readonly: "Lecture seule",
+    required: "Champ obligatoire",
+    title: "Libellé",
+    domain: "Filtre de relation",
+    color: "Couleur",
+    "value:set": "Définir la valeur",
+    "value:add": "Ajouter un élément",
+    "value:del": "Retirer un élément"
+  };
+  var pathEnd = /^((?:[a-zA-Z_]\w*(?:\[\])?\.)*)(\w*)$/;
+  function filterPath(text) {
+    const clean = text.replace(/'(?:''|[^'])*(?:'|$)/g, "#");
+    return clean.match(/(?<![\w$.])self\.((?:[a-zA-Z_]\w*(?:\[\])?\.)*)(\w*)$/);
+  }
+  function parameters(t) {
+    const clean = (t.filter || "").replace(/'(?:''|[^'])*(?:'|$)/g, " ");
+    return [...new Set([...clean.matchAll(/(?<!:):([A-Za-z_]\w*)/g)].map((m) => m[1]))].filter((k) => !t.bound?.includes(k));
+  }
+  async function pathFields(type, trail, token, query = false) {
+    if (!type?.name || type.name === "?") return [];
+    let list = await fields(type.name);
+    const path = [...type.path || [], ...trail.split(".").filter(Boolean)];
+    for (const step of path) {
+      if (token?.isCancellationRequested) return [];
+      const field = list.find((f) => f.name === step.replace(/\[\]$/, ""));
+      if (!field?.target) return [];
+      if (/_TO_MANY$/.test(field.type) && !query) return [];
+      list = await fields(field.target);
+    }
+    return list;
+  }
+  function details(f) {
+    return [f.label, f.type, f.target, f.options?.length ? f.options.slice(0, 6).map((o) => o.value + " = " + o.title).join(", ") + (f.options.length > 6 ? "…" : "") : ""].filter(Boolean).join(" · ");
+  }
+  async function metaNames(views, prefix, owner, viewType, stale) {
+    if (!/^[\w.-]{0,150}$/.test(prefix)) return [];
+    const ref = views ? "MetaView" : "MetaAction";
+    const model = views && owner ? resolveModel2(await models2(), owner) : null;
+    const type = views && /^[a-z-]+$/.test(viewType || "") ? viewType : null;
+    const q = prefix.toLowerCase();
+    const key = JSON.stringify([ref, model, type, q]);
+    if (!catalog.has(key)) await new Promise((resolve) => setTimeout(resolve, 150));
+    if (stale()) return [];
+    return cached(key, async () => {
+      const tests = [], args = {};
+      if (q) {
+        tests.push("LOWER(self.name) LIKE :prefix");
+        args.prefix = q + "%";
+      }
+      if (views) {
+        tests.push("COALESCE(self.extension, FALSE) = FALSE", "COALESCE(self.computed, FALSE) = FALSE");
+        if (model) {
+          tests.push("self.model = :modelName");
+          args.modelName = model;
+        }
+        if (type) {
+          tests.push("self.type = :viewType");
+          args.viewType = type;
+        }
+      }
+      const { data } = await api("rest/com.axelor.meta.db." + ref + "/search", {
+        fields: ["name", "type", "module", "model"],
+        sortBy: ["name"],
+        limit: 80,
+        offset: 0,
+        data: tests.length ? { _domain: tests.join(" AND "), _domainContext: args } : {}
+      });
+      const names = /* @__PURE__ */ new Map();
+      for (const r of data || []) {
+        if (typeof r.name !== "string" || !/^[\w.-]+$/.test(r.name) || !r.name.toLowerCase().startsWith(q)) continue;
+        if (!names.has(r.name)) names.set(r.name, [r.type, r.module, r.model].filter(Boolean).join(" · "));
+      }
+      return [...names];
+    });
+  }
+  function createProvider(L, bridge = false) {
+    const K = L.CompletionItemKind;
+    function snippet(label2, body, detail, kind = K.Snippet) {
+      return {
+        label: label2,
+        kind,
+        detail,
+        insertText: body.replace(/\$(?=[a-zA-Z_])/g, "\\$").replace(/#(\d+)/g, (_, n) => "$" + n),
+        insertTextRules: L.CompletionItemInsertTextRule.InsertAsSnippet
+      };
+    }
+    const xml = xmlSnippets.map(([k, v]) => snippet(k, v, "Extrait XML Axelor"));
+    const groovy = [
+      ...GROOVY_SNIPPETS.map(([k, v]) => snippet(k, v, v.startsWith("$em") ? help.$em : "Extrait Groovy")),
+      ...Object.entries(help).map(([label2, detail]) => ({ label: label2, detail, kind: K.Variable, insertText: label2 })),
+      ...[...GROOVY_KEYWORDS, ...GROOVY_LITERALS, ...GROOVY_TYPES].map((label2) => ({ label: label2, kind: K.Keyword, insertText: label2 }))
+    ];
+    const member = {};
+    for (const [k, rows] of Object.entries(methods)) {
+      member[k] = rows.map(([name, args, desc]) => snippet(name, name + "(" + args + ")", desc + (k === "$em" ? " " + help.$em : ""), K.Method));
+    }
+    const fieldItem = (f) => ({ label: f.name, kind: K.Field, insertText: f.name, detail: details(f) });
+    const triggers = /* @__PURE__ */ new Set(["order", "filter", "select", "bind", "update", "setAttr", "setValue", "setHidden", "setRequired", "setReadonly", "setColor"]);
+    const suggest = { id: "editor.action.triggerSuggest", title: "Proposer des champs" };
+    for (const item of member.$response) if (triggers.has(item.label)) item.command = suggest;
+    function methodItem([name, params, returns, help2, body], type, container = "") {
+      const expand = (s) => s.replace(/\bT\b/g, type).replace(/\bC\b/g, container);
+      const args = params ? params.split(",").map((_, i) => "#" + (i + 1)).join(", ") : "";
+      const detail = name + "(" + expand(params) + ") → " + expand(returns);
+      const item = snippet(name, body || name + "(" + args + ")", detail, K.Method);
+      item.documentation = help2;
+      if (triggers.has(name)) item.command = suggest;
+      return item;
+    }
+    async function membersFor(target, stale) {
+      let { kind, name } = target;
+      if (!name || name === "?" || target.path.length > 48) return [];
+      if (kind === "repo" || kind === "query" || kind === "selector") {
+        const rows = kind === "repo" ? repositories : kind === "selector" ? [["fetch", "int limite, int décalage", "List<Map>", "Lit les colonnes sélectionnées avec une limite et un décalage."]] : queries;
+        return rows.filter((r) => r[0] !== "filter" || target.filter == null).map((r) => methodItem(r, simple(name)));
+      }
+      for (let i = 0; i <= target.path.length; i++) {
+        if (stale()) return [];
+        const step = target.path[i], many = kind === "list" || kind === "set";
+        const element = simple(name), container = (kind === "set" ? "Set" : "List") + "<" + element + ">";
+        const rows = many ? kind === "list" ? lists : collections : scalars.get(name);
+        if (step?.index) {
+          if (!many) return [];
+          kind = "record";
+          continue;
+        }
+        if (step?.method) {
+          const method = rows?.find((r) => r[0] === step.method) || common.find((r) => r[0] === step.method);
+          if (method) {
+            const result = method[2];
+            if (result === "C") continue;
+            if (result === "T") {
+              kind = "record";
+              continue;
+            }
+            if (result === "List<?>") {
+              kind = "list";
+              name = "?";
+              continue;
+            }
+            name = boxed[result] || result;
+            if (!scalars.has(name)) return [];
+            kind = "record";
+            continue;
+          }
+        }
+        if (rows) {
+          if (step) return [];
+          return [...rows, ...common].map((row) => methodItem(row, element, container));
+        }
+        if (name === "?" || stale()) return [];
+        const list = await fields(name);
+        if (!list.length || stale()) return [];
+        if (step) {
+          const f = step.method ? list.find((f2) => step.empty && !f2.virtual && step.method === "get" + upperFirst(f2.name)) : list.find((f2) => f2.name === step);
+          if (!f) return [];
+          name = f.target || fieldTypes[f.type];
+          if (!name) return [];
+          kind = isMany(f) ? f.type === "MANY_TO_MANY" ? "set" : "list" : "record";
+          continue;
+        }
+        const items = list.map(fieldItem);
+        if (kind === "context") return items;
+        for (const f of list) {
+          if (f.virtual) continue;
+          const suffix = upperFirst(f.name), value = fieldType(f);
+          items.push(methodItem(["get" + suffix, "", value, "Lit le champ « " + f.label + " » de " + element + "."], element));
+          if (!f.protected) items.push(methodItem([
+            "set" + suffix,
+            value + " " + f.name,
+            "void",
+            "Affecte le champ « " + f.label + " » de " + element + " en mémoire."
+          ], element));
+        }
+        return items.concat(common.map((row) => methodItem(row, element)));
+      }
+      return [];
+    }
+    const repoItem = {
+      ...snippet("__repo__", "__repo__(#1)#0", repoHint, K.Function),
+      command: { id: "editor.action.triggerSuggest", title: "Choisir le modèle" }
+    };
+    function special(script) {
+      const items = script ? [
+        {
+          label: "__user__ → $request.getUser()",
+          filterText: "__user__",
+          insertText: "$request.getUser()",
+          kind: K.Variable,
+          detail: variables.__user__
+        }
+      ] : Object.entries(variables).map(([label2, detail]) => ({ label: label2, kind: K.Variable, insertText: label2, detail }));
+      return [repoItem, ...items];
+    }
+    const attrItems = Object.entries(ATTRS).map(([label2, detail]) => ({
+      label: label2,
+      detail,
+      insertText: label2,
+      kind: K.Property
+    }));
+    const responseFields = /* @__PURE__ */ new Set(["setValue", "setAttr", "setHidden", "setRequired", "setReadonly", "setColor"]);
+    const empty = { suggestions: [] };
+    const provider2 = {
+      triggerCharacters: [".", "$", "<", "(", "_", '"', "'", "-", ",", ":"],
+      provideCompletionItems(model, p, ctx, token) {
+        const mode = context(model, p), line = model.getLineContent(p.lineNumber);
+        const left = line.slice(0, p.column - 1), word = left.match(/\$?\w*$/)[0];
+        const version = model.getVersionId?.();
+        const stale = () => token?.isCancellationRequested || model.isDisposed?.() || version !== model.getVersionId?.();
+        function result(items, prefix = "", extra = 0, incomplete = false) {
+          if (stale() || prefix.length >= p.column) return empty;
+          const range = {
+            startLineNumber: p.lineNumber,
+            endLineNumber: p.lineNumber,
+            startColumn: p.column - prefix.length,
+            endColumn: p.column + extra
+          };
+          return { incomplete, suggestions: items.map((item) => ({ ...item, range })) };
+        }
+        const safe = (fn) => fn().catch(() => empty);
+        const modelNames = (prefix) => safe(async () => {
+          const qualified = prefix.includes(".");
+          return result((await models2()).map((n) => ({
+            label: qualified ? n : simple(n),
+            filterText: qualified ? n : simple(n),
+            insertText: n,
+            kind: K.Class,
+            detail: n
+          })), prefix);
+        });
+        const paths = (type, match, kind = "field") => safe(async () => {
+          if (!match || !type || kind === "update" && match[1]) return empty;
+          const list = await pathFields(type, match[1], token, ["filter", "order", "select"].includes(kind));
+          const usable = list.filter((f) => {
+            if (kind === "update") return !f.protected && !/_TO_MANY$/.test(f.type);
+            if (kind === "order" || kind === "select") return f.type !== "BINARY" && !f.virtual;
+            return true;
+          });
+          return result(usable.map(fieldItem), match[2]);
+        });
+        const path = (type, text, kind) => paths(type, text.match(pathEnd), kind);
+        const picked = contexts.get(model);
+        const script = mode === "groovy" && model.getLanguageId() !== GROOVY_LANG;
+        const markup = mode === "sq" || mode === "dq";
+        let source, owner = picked, expression = false;
+        if (markup || mode === "root" && /(?:self\.|<domain>)/.test(left)) {
+          source = beforeCursor(model, p, left);
+          const x = xmlScope(source, model, p);
+          const a = x.attr, v = x.value || "";
+          const parent = [...x.stack].reverse().find((t2) => t2.attrs.model);
+          owner = x.attrs.model || parent?.attrs.model || picked;
+          const type = { name: owner };
+          if (a === "model" && /^[\w.]*$/.test(v)) return modelNames(v);
+          if (a === "name" && x.name === "field" || a === "for" && x.name === "attribute") {
+            return path(type, v.split(",").pop().trimStart());
+          }
+          if (a === "name" && x.name === "attribute") return result(attrItems, v);
+          if (a === "domain" || x.name === "domain" && !a) {
+            const domain = a ? v : source.slice(source.lastIndexOf(">") + 1);
+            const match = filterPath(domain);
+            if (!match) return empty;
+            if (a && x.name === "field" && x.attrs.name) type.path = x.attrs.name.split(".");
+            return paths(type, match, "filter");
+          }
+          const view = a === "name" && x.name === "view";
+          if (view || a === "name" && x.name === "action" || /^on(?:Click|Change|Load|New|Save|Select|TabSelect|Search|Open|Refresh|Focus|Blur)$/.test(a || "")) {
+            const prefix = v.split(",").pop().trimStart();
+            return safe(async () => {
+              const entries = await metaNames(view, prefix, owner, x.attrs.type, stale);
+              return result(entries.map(([label2, detail]) => ({ label: label2, detail, kind: K.Reference, insertText: label2 })), prefix, 0, true);
+            });
+          }
+          if (markup) {
+            if (!/^\s*eval:\s*/.test(v)) return empty;
+            expression = true;
+            source = v.replace(/^\s*eval:\s*/, "");
+          }
+        }
+        if (mode !== "groovy" && !expression) {
+          const match = left.match(/<?[\w-]*$/)[0];
+          if (mode !== "root" && mode !== "body" && !(mode === "tag" && match.startsWith("<"))) return empty;
+          if (!match && ctx?.triggerCharacter) return empty;
+          return result(xml, match, match.startsWith("<") && line[p.column - 1] === ">" ? 1 : 0);
+        }
+        const obj = left.match(/(\$(?:request|response|em))\??\.(\w*)$/);
+        if (obj) return result(member[obj[1]], obj[2]);
+        if (word.startsWith("__")) {
+          const items = special(script);
+          if (line[p.column - 1] === "(") items[0] = { ...repoItem, insertText: "__repo__", command: void 0 };
+          return result(items, word);
+        }
+        source ?? (source = beforeCursor(model, p, left));
+        const start = source.lastIndexOf("<![CDATA[");
+        if (start > source.lastIndexOf("]]>")) source = source.slice(start + 9);
+        const state = analyse(source, owner);
+        if (state.comment) return empty;
+        const { method, receiver: t, arg, quote, target, current } = state;
+        if (quote !== null) {
+          if (state.owner === "$response" && responseFields.has(method)) {
+            if (arg === 0) return path({ name: current }, quote);
+            if (method === "setAttr" && arg === 1) return result(attrItems, quote);
+            if (method === "setValue" && arg === 1 && current && state.first) return safe(async () => {
+              const f = (await fields(current)).find((f2) => f2.name === state.first);
+              return result((f?.options || []).map((o) => ({
+                label: String(o.value),
+                insertText: String(o.value),
+                detail: o.title,
+                kind: K.EnumMember
+              })), quote);
+            });
+          }
+          if (t?.kind !== "query") return empty;
+          if (method === "filter" && arg === 0) return paths(t, filterPath(quote), "filter");
+          if (method === "order" && arg === 0) {
+            const value = quote.replace(/^-/, "");
+            if (value.startsWith("self.")) return empty;
+            return path(t, value, "order");
+          }
+          if (method === "select") return path(t, quote, "select");
+          if (method === "update" && arg === 0) return path(t, quote.replace(/^self\./, ""), "update");
+          if (method === "bind" && arg === 0) return result(parameters(t).map((label2) => ({
+            label: label2,
+            insertText: label2,
+            kind: K.Variable,
+            detail: "Paramètre du filtre"
+          })), quote);
+          return empty;
+        }
+        const inside = source.match(/__repo__\s*\(\s*([\w.]*)$/);
+        if (inside) return modelNames(inside[1]);
+        if (/\.\w*$/.test(left)) {
+          if (!target) return empty;
+          return safe(async () => {
+            const items = await membersFor(target, stale);
+            if (/^\s*[({]/.test(line.slice(p.column - 1))) {
+              for (const item of items) if (item.kind === K.Method) {
+                item.insertText = item.label;
+                delete item.command;
+              }
+            }
+            return result(items, word);
+          });
+        }
+        if (ctx?.triggerCharacter && !["_", "$"].includes(ctx.triggerCharacter)) return empty;
+        const vars = [...state.env].filter(([, t2]) => t2).map(([label2, t2]) => ({
+          label: label2,
+          insertText: label2,
+          kind: K.Variable,
+          detail: t2.name
+        }));
+        const basic = [...vars, ...special(script), ...groovy];
+        if (expression && current) return safe(async () => {
+          const names = await pathFields({ name: current }, "", token);
+          return result([...names.map((f) => ({ label: f.name, insertText: f.name, kind: K.Field, detail: details(f) })), ...basic], word);
+        });
+        return result(basic, word);
+      },
+      provideHover(model, p, token) {
+        const line = model.getLineContent(p.lineNumber);
+        const mode = context(model, p);
+        if (mode !== "groovy" && !(["sq", "dq"].includes(mode) && line.includes("eval:"))) return;
+        for (const a of line.matchAll(/(__\w+__|\$(?:response|request|em|json)|\blog\b)(?:\??\.(\w+))?/g)) {
+          if (p.column <= a.index || p.column > a.index + a[0].length + 1) continue;
+          const name = a[1], item = member[name]?.find((i) => i.label === a[2]);
+          const desc = name === "__repo__" ? repoHint : variables[name] || item?.detail || help[name];
+          if (!desc) continue;
+          const note = name === "__repo__" || name === "__user__" || a[2] === "getUser" ? previewHint : variables[name] && mode === "groovy" && model.getLanguageId() !== GROOVY_LANG ? "Variable de contexte non garantie dans un action-script." : "";
+          const live = name === "__user__" || name === "$request" && ["user", "getUser"].includes(a[2]);
+          const hint = bridge ? note === previewHint ? "Utilisez la commande Axelor Bridge : Aperçu des données." : note : live ? "Maintenez Alt avant le survol pour voir votre session." : note;
+          const contents = [{ value: "`" + a[0] + "`\n\n" + desc + (hint ? "\n\n" + hint : "") }];
+          if (live && alt) return userHover(contents, token);
+          return { contents };
+        }
+      }
+    };
+    return provider2;
+  }
+
+  // userscript/src/assistance.ts
+  var provider = createProvider({
+    CompletionItemKind: new Proxy({}, { get: (_, name) => String(name) }),
+    CompletionItemInsertTextRule: { InsertAsSnippet: 1 }
+  }, true);
+  async function assist(request, text, language) {
+    const reply = { type: "assisted", id: request.id, items: [] };
+    switch (request.op) {
+      case "models":
+        reply.items = (await models2()).map((label2) => ({ label: label2 }));
+        return reply;
+      case "fields":
+        reply.items = (await previewFields(request.model)).map((f) => ({ label: f.name, detail: f.label }));
+        return reply;
+      case "preview": {
+        const { rows } = await previewRows(request.model, request.key);
+        reply.items = rows.map(([label2, detail]) => ({ label: label2, detail }));
+        return reply;
+      }
+    }
+    if (request.revision !== textRevision(text)) return reply;
+    const lines = text.split(/\r\n?|\n/);
+    const { line, column } = request;
+    if (line > lines.length || column > lines[line - 1].length + 1) return reply;
+    const model = {
+      getLineContent: (number) => lines[number - 1],
+      getLineCount: () => lines.length,
+      getLanguageId: () => language
+    };
+    const position = { lineNumber: line, column };
+    if (request.op === "hover") {
+      const hover = await provider.provideHover(model, position);
+      reply.items = hover?.contents.map(({ value }) => ({ label: value })) ?? [];
+    } else {
+      const result = await provider.provideCompletionItems(model, position);
+      reply.incomplete = result.incomplete;
+      reply.items = result.suggestions.map((item) => ({
+        label: item.label,
+        kind: item.kind,
+        insertText: item.insertText,
+        filterText: item.filterText,
+        detail: item.detail,
+        documentation: item.documentation,
+        snippet: item.insertTextRules === 1,
+        suggest: item.command?.id === "editor.action.triggerSuggest",
+        start: item.range.startColumn - 1,
+        end: item.range.endColumn - 1
+      }));
+    }
+    return reply;
+  }
+
+  // userscript/src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.2.1 2026-12-20T15:27:35.223Z" : "dev";
+  var BUILD_ID = true ? "0.3.0 2026-12-22T07:06:29.501Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
@@ -349,7 +1652,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     return (text ?? "").replaceAll(/\s+/g, " ").trim().slice(0, length);
   }
 
-  // src/ui.ts
+  // userscript/src/ui.ts
   var BUTTON_LABEL = "Modifier dans VS Code";
   var CONNECTED_LABEL = "Connecté à VS Code (cliquer pour arrêter)";
   var CONNECTING_LABEL = "Connexion à VS Code…";
@@ -504,7 +1807,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     button.disabled = state === "connecting";
   }
 
-  // src/session.ts
+  // userscript/src/session.ts
   var SocketClosedError = class extends Error {
     constructor(code, reason) {
       super(`VS Code closed the connection (code ${code}${reason ? `: ${reason}` : ""})`);
@@ -536,6 +1839,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
       __publicField(this, "onStateChange");
       /** Stage reached by `start()`; the failing stage when it reports a diagnostic. */
       __publicField(this, "stage", "monaco");
+      /** Record field edited; `''` until `resolveField` finds it when the page does not name it (AOS 8.5.7). */
       __publicField(this, "field");
       __publicField(this, "info");
       __publicField(this, "model");
@@ -585,6 +1889,9 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
         this.stage = "record";
         this.recordId = target.id;
         this.modelName = await resolveModel(target.action);
+        if (this.field === "") {
+          this.field = await this.resolveField();
+        }
         const record = await fetchRecord(this.modelName, this.recordId, this.field);
         this.version = record.version;
         this.recordName = record.name;
@@ -620,6 +1927,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
       if (socket && socket.readyState !== WebSocket.CLOSED) {
         socket.close();
       }
+      clearCatalog();
       this.setState("closed");
     }
     // ---- Connection -------------------------------------------------------------------------
@@ -682,6 +1990,14 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
           this.stop();
         };
       });
+    }
+    /** The record field holding the editor's text, when the page does not name it (AOS 8.5.7). Refuses unless exactly one matches. */
+    async resolveField() {
+      const fields2 = matchField(await fetchRecordFields(this.modelName, this.recordId), this.currentText());
+      if (fields2.length === 1) {
+        return fields2[0];
+      }
+      throw new Error(fields2.length === 0 ? "Champ introuvable : le texte de l'éditeur ne correspond à aucun champ de la fiche. Enregistrez ou actualisez la fiche, puis réessayez." : `Champ ambigu : le texte de l'éditeur correspond à plusieurs champs (${fields2.join(", ")}). Modification dans VS Code impossible sur cette version d'Axelor.`);
     }
     /** Single place where failures become page diagnostics. */
     report(stage, error) {
@@ -750,7 +2066,9 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
         this.stop();
         return;
       }
-      const replacement = findEditors(document).find((element) => editorInfo(element)?.field === this.field);
+      const named = findEditors(document).filter((element) => editorInfo(element)?.field === this.field);
+      const unnamed = findEditors(document).filter((element) => editorInfo(element)?.field === "");
+      const replacement = named[0] ?? (unnamed.length === 1 ? unnamed[0] : void 0);
       if (replacement && this.attach(replacement) && this.pendingText !== void 0) {
         this.enqueue(async () => {
           if (this.pendingText !== void 0) {
@@ -812,6 +2130,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     sendText() {
       this.syncedText = this.currentText();
       this.send({
+        assistance: true,
         title: document.title,
         url: window.location.href,
         syntax: detectLanguage(this.currentText(), this.info?.language ?? "plaintext"),
@@ -835,6 +2154,16 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     }
     handleTyped(message) {
       switch (message.type) {
+        case "assist": {
+          const socket = this.socket;
+          void this.queue.then(async () => {
+            if (socket !== this.socket || this.state !== "connected") return;
+            const text = this.currentText();
+            const result = await assist(message, text, this.info?.language ?? "plaintext").catch(() => ({ type: "assisted", id: message.id, items: [], failed: true }));
+            if (socket === this.socket && this.state === "connected" && text === this.currentText()) this.send(result);
+          });
+          break;
+        }
         case "config": {
           this.pollSeconds = message.pollSeconds;
           if (this.state === "connected") {
@@ -973,7 +2302,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     }
     /** Clicks Axelor's save and reports the outcome: new version, conflict, or failure. */
     async save() {
-      if (!toolbarRoot(this.element).querySelector(TOOLBAR_ITEM("save"))) {
+      if (!toolbarButton("save", toolbarRoot(this.element))) {
         const readonly = Boolean(editorInfo(this.element)?.readonly);
         this.send({
           type: "saveResult",
@@ -995,7 +2324,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
           const dialogs = openDialogs().filter((dialog) => !dialogsBefore.has(dialog));
           const conflict = dialogs.find((dialog) => isConflictDialog(dialog));
           if (conflict) {
-            conflict.querySelector(DIALOG_CANCEL)?.click();
+            dialogButton(conflict, "cancel")?.click();
             const server = await this.readRecord();
             this.send({ type: "saveResult", ok: false, error: "conflict", serverText: server.text, message: "quelqu'un d'autre a enregistré cette fiche" });
             return;
@@ -1094,15 +2423,15 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
             seen.add(dialog);
             dialogsSeen++;
             const discard = isDiscardChangesDialog(dialog);
-            log("dialog", dialog.dataset.testid ?? "?", `"${excerpt(dialogText(dialog))}"`, `matched=${discard}`, `confirm=${discard && Boolean(dialog.querySelector(DIALOG_CONFIRM))}`);
+            log("dialog", dialog.dataset.testid ?? "?", `"${excerpt(dialogText(dialog))}"`, `matched=${discard}`, `confirm=${discard && Boolean(dialogButton(dialog, "confirm"))}`);
           }
         }
-        const question = dialogs.find((dialog) => isDiscardChangesDialog(dialog) && dialog.querySelector(DIALOG_CONFIRM));
+        const question = dialogs.find((dialog) => isDiscardChangesDialog(dialog) && dialogButton(dialog, "confirm"));
         leftOpen = question;
         if (question) {
           if (!confirmed.has(question)) {
             confirmed.add(question);
-            question.querySelector(DIALOG_CONFIRM).click();
+            dialogButton(question, "confirm").click();
             log("dialog confirmed (Ok)");
             restart();
           }
@@ -1214,7 +2543,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     }
   };
 
-  // src/bridge.ts
+  // userscript/src/bridge.ts
   var DEFAULT_PORT = 4001;
   var PORT_KEY = "axelorBridge.port";
   var SCAN_DELAY_MS = 250;
@@ -1229,7 +2558,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
   function keyFor(element) {
     const info = editorInfo(element);
     const target = parseHash(window.location.hash);
-    return info && target ? `${target.action}/${target.id}/${info.field}` : void 0;
+    return info && target ? `${target.action}/${target.id}/${info.field || info.uri}` : void 0;
   }
   function isOwnMutation(record) {
     if (isBridgeNode(record.target)) {
@@ -1255,13 +2584,13 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
         if (state === "closed" && sessions.get(key) === session) {
           sessions.delete(key);
         }
-        scan();
+        scan2();
       };
       sessions.set(key, session);
-      scan();
+      scan2();
       void session.start();
     }
-    function scan() {
+    function scan2() {
       for (const element of findEditors(document)) {
         const key = keyFor(element);
         if (!key) {
@@ -1276,7 +2605,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     function scheduleScan() {
       scanTimer ?? (scanTimer = setTimeout(() => {
         scanTimer = void 0;
-        scan();
+        scan2();
       }, SCAN_DELAY_MS));
     }
     const observer = new MutationObserver((records) => {
@@ -1286,7 +2615,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     });
     observer.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("hashchange", scheduleScan);
-    scan();
+    scan2();
     return () => {
       observer.disconnect();
       window.removeEventListener("hashchange", scheduleScan);
@@ -1297,7 +2626,7 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
     };
   }
 
-  // src/main.ts
+  // userscript/src/main.ts
   log("build", BUILD_ID);
   startBridge();
 })();
