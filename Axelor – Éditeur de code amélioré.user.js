@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Axelor – Éditeur de code amélioré
 // @namespace    axelor-codeeditor-plus
-// @version      1.6.1
+// @version      1.7.1
 // @license      MIT
-// @description  Monaco pour Axelor : Groovy et XML, extraits, autocomplétion des méthodes, requêtes, variables et attributs XML, aide et aperçu des données à la demande.
+// @description  Monaco pour Axelor : Groovy, JavaScript, XML et domaines JPQL, coloration des paramètres, autocomplétion des champs, relations, alias et méthodes, aide et aperçu des données à la demande.
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @run-at       document-start
@@ -14,6 +14,62 @@
 // ou une « correspondance utilisateur » dans les paramètres Tampermonkey du script.
 "use strict";
 (() => {
+  // userscript/src/jpql.js
+  var JPQL_LANG = "axelor-jpql";
+  var jpqlGrammar = {
+    ignoreCase: true,
+    tokenPostfix: ".jpql",
+    tokenizer: {
+      root: [
+        [/\s+/, ""],
+        [/--.*$/, "comment"],
+        [/\/\*/, "comment", "@comment"],
+        [/'(?:''|[^'])*(?:'|$)/, "string"],
+        [/"(?:""|[^"])*(?:"|$)/, "string"],
+        [/:[a-z_]\w*|\?\d+/, "variable"],
+        [/\b(?:select|distinct|from|as|where|join|inner|left|outer|right|fetch|on|group|by|having|order|asc|desc|and|or|not|is|null|empty|true|false|in|like|escape|between|exists|all|any|some|member|of|case|when|then|else|end|new|update|set|delete|current_date|current_time|current_timestamp)\b/, "keyword"],
+        [/[a-z_]\w*(?=\s*\()/, "type"],
+        [/[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?/, "number"],
+        [/<>|!=|<=|>=|[=<>+*/%-]/, "operator"],
+        [/[(),.]/, "delimiter"],
+        [/[a-z_]\w*/, "identifier"]
+      ],
+      comment: [[/\*\//, "comment", "@pop"], [/[^*]+/, "comment"], [/\*/, "comment"]]
+    }
+  };
+  function mask(query) {
+    return query.replace(/'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, " ");
+  }
+  function domainPath(source, owner) {
+    const start = source.lastIndexOf("<![CDATA[");
+    if (start < 0) return;
+    const query = mask(source.slice(start + 9));
+    const tail = query.match(/(?<![\w$.:])([a-z_]\w*)\.((?:[a-z_]\w*\.)*)(\w*)$/i);
+    if (!tail) return;
+    const scopes = [/* @__PURE__ */ new Map([["self", { name: owner, path: [] }]])];
+    function lookup(key) {
+      for (let i = scopes.length - 1; i >= 0; i--) {
+        const match = scopes[i].get(key.toLowerCase());
+        if (match) return match;
+      }
+    }
+    const declarations = /[()]|\b(from|join)\s+(?:fetch\s+)?([a-z_]\w*(?:\.[a-z_]\w*)*)\s+(?:as\s+)?([a-z_]\w*)\b/gi;
+    for (const match of query.slice(0, tail.index).matchAll(declarations)) {
+      if (match[0] === "(") scopes.push(/* @__PURE__ */ new Map());
+      else if (match[0] === ")") {
+        if (scopes.length > 1) scopes.pop();
+      } else {
+        const [, verb, entity, alias] = match;
+        const [base, ...path] = entity.split(".");
+        const parent = verb.toLowerCase() === "join" && path.length && lookup(base);
+        const type2 = parent ? { name: parent.name, path: [...parent.path, ...path] } : { name: entity, path: [] };
+        if (alias.toLowerCase() !== "self") scopes.at(-1).set(alias.toLowerCase(), type2);
+      }
+    }
+    const type = lookup(tail[1]);
+    if (type?.name) return { type, trail: tail[2], prefix: tail[3] };
+  }
+
   // userscript/src/engine.js
   var GROOVY_LANG = "groovy";
   var ACTION_XML_LANG = "axelor-action-xml";
@@ -126,18 +182,43 @@
   var nested = /* @__PURE__ */ new Set(["plain", "comment", "dq", "sq"]);
   var tokenizer = {};
   var scanners = {};
-  for (const [state, entries] of Object.entries(rules)) {
+  var embedded = { groovy: GROOVY_LANG };
+  function compileState(state, entries) {
     tokenizer[state] = entries.map(([re, token, to]) => {
       if (!to) return [re, token];
       const a = { token };
-      if (to === "back" || state === "groovy") a.next = "@pop";
-      else if (nested.has(to) || to === "groovy") a.next = "@" + to;
+      if (to === "back" || embedded[state]) a.next = "@pop";
+      else if (nested.has(to) || embedded[to]) a.next = "@" + to;
       else a.switchTo = "@" + to;
-      if (to === "groovy") a.nextEmbedded = GROOVY_LANG;
-      if (state === "groovy") a.nextEmbedded = "@pop";
+      if (embedded[to]) a.nextEmbedded = embedded[to];
+      if (embedded[state]) a.nextEmbedded = "@pop";
       return [re, a];
     });
     scanners[state] = entries.map(([re, , to]) => [new RegExp(re.source, "iy"), to]);
+  }
+  for (const [state, entries] of Object.entries(rules)) compileState(state, entries);
+  function enableEditorLanguages(jpqlLanguage) {
+    embedded.javascript = "javascript";
+    compileState("script", [
+      [/language\s*=\s*(?:"(?:js|javascript)"|'(?:js|javascript)')/, "attribute.value", "javascriptTag"],
+      ...rules.script
+    ]);
+    compileState("javascriptTag", [...attrs, [/>/, "delimiter", "javascriptBody"]]);
+    compileState("javascriptBody", [
+      [/<!\[CDATA\[/, "delimiter.cdata", "javascript"],
+      ...rules.body.slice(1)
+    ]);
+    compileState("javascript", [[/\]\]>/, "delimiter.cdata", "javascriptBody"]]);
+    embedded.jpql = jpqlLanguage;
+    compileState("root", [[/<(?:[\w.-]+:)?domain(?=[\s/>]|$)/, "tag", "domainTag"], ...rules.root]);
+    compileState("domainTag", [...attrs, [/>/, "delimiter", "domainBody"]]);
+    compileState("domainBody", [
+      [/<!\[CDATA\[/, "delimiter.cdata", "jpql"],
+      [/<!--/, "comment", "comment"],
+      [/<\/(?:[\w.-]+:)?domain\s*>/, "tag", "root"],
+      [/[^<]+/, ""]
+    ]);
+    compileState("jpql", [[/\]\]>/, "delimiter.cdata", "domainBody"]]);
   }
   var indexes = /* @__PURE__ */ new WeakMap();
   function scan(text, input) {
@@ -145,7 +226,7 @@
     let pos = 0, found = false;
     const marks = [[0, state]];
     while (pos < text.length) {
-      if (state === "groovy") {
+      if (embedded[state]) {
         const start = pos;
         pos = text.indexOf("]]>", pos);
         if (!found && /\S/.test(text.slice(start, pos < 0 ? text.length : pos))) found = true;
@@ -203,6 +284,11 @@
       state = s;
     }
     return state;
+  }
+  function xmlTitle(model) {
+    const rows = index(model).rows;
+    const has = (language) => rows.some((row) => row.marks.some(([, state]) => state === language));
+    return ["XML", has("groovy") && "Groovy", has("javascript") && "JavaScript", has("jpql") && "JPQL"].filter(Boolean).join(" + ");
   }
   var watched = /* @__PURE__ */ new WeakSet();
   function watch(m, model) {
@@ -964,7 +1050,7 @@
     const match = repository(preceding(model, p, line));
     return match && !/\n\s*[^.\s?]/.test(match[2]) ? match[1] : "";
   }
-  function createProvider(L, bridge = false) {
+  function createProvider(L, bridge = false, domainPath2) {
     const K = L.CompletionItemKind;
     function snippet(label, body, detail, kind = K.Snippet) {
       return {
@@ -1094,7 +1180,8 @@
     const provider = {
       triggerCharacters: [".", "$", "<", "(", "_", '"', "'", "-", ",", ":"],
       provideCompletionItems(model, p, ctx, token) {
-        const mode = context(model, p), line = model.getLineContent(p.lineNumber);
+        const xmlState = context(model, p), line = model.getLineContent(p.lineNumber);
+        const mode = xmlState === "domainBody" ? "root" : xmlState;
         const left = line.slice(0, p.column - 1), word = left.match(/\$?\w*$/)[0];
         const version = model.getVersionId?.();
         const stale = () => token?.isCancellationRequested || model.isDisposed?.() || version !== model.getVersionId?.();
@@ -1131,6 +1218,13 @@
         });
         const path = (type, text, kind) => paths2(type, text.match(pathEnd), kind);
         const picked = contexts.get(model);
+        if (mode === "jpql" && domainPath2) {
+          const source2 = beforeCursor(model, p, left);
+          const scope = xmlScope(source2, model, p);
+          const parent = [...scope.stack].reverse().find((t2) => t2.attrs.model);
+          const ref = domainPath2(source2, parent?.attrs.model || picked);
+          return ref ? path(ref.type, ref.trail + ref.prefix, "filter") : empty;
+        }
         const script = mode === "groovy" && model.getLanguageId() !== GROOVY_LANG;
         const markup = mode === "sq" || mode === "dq";
         let source, owner = picked, expression = false;
@@ -1266,8 +1360,8 @@
     };
     return provider;
   }
-  function providers(m) {
-    const L = m.languages, provider = createProvider(L);
+  function providers(m, domainPath2) {
+    const L = m.languages, provider = createProvider(L, false, domainPath2);
     for (const id of [GROOVY_LANG, ACTION_XML_LANG, "xml"]) {
       L.registerCompletionItemProvider(id, provider);
       L.registerHoverProvider(id, provider);
@@ -1519,7 +1613,7 @@
     head.append(
       icon("code"),
       el("strong", "", "Éditeur de code amélioré"),
-      el("small", "", "v1.6.1"),
+      el("small", "", "v1.7.1"),
       tool("close", "Fermer", () => dlg.close())
     );
     const guide = el("div", "axp-guide");
@@ -1528,7 +1622,11 @@
     }
     entry(
       "Ce que l’extension ajoute à Axelor",
-      "La coloration Groovy fonctionne dans les champs Groovy et les blocs CDATA des scripts Groovy en XML. Le libellé XML + Groovy apparaît dès que le script contient du texte."
+      'La coloration suit la balise XML. Les blocs CDATA des scripts utilisent Groovy ou JavaScript (language="js" ou language="javascript"). Les blocs CDATA des domaines utilisent JPQL.'
+    );
+    entry(
+      "Domaines JPQL",
+      "Dans le CDATA de <domain>, tapez un point après self, une relation ou un alias déclaré avec FROM ou JOIN. Les paramètres comme :critere restent distincts des noms de champs. Ctrl + Espace relance les suggestions."
     );
     entry(
       "Aide à la rédaction",
@@ -1953,7 +2051,7 @@
     }
     function title() {
       const id = ed.getModel()?.getLanguageId();
-      label.textContent = id === ACTION_XML_LANG ? "XML + Groovy" : id === "groovy" ? "Groovy" : id === "xml" ? "XML" : id || "Code";
+      label.textContent = id === ACTION_XML_LANG ? xmlTitle(ed.getModel()) : id === "groovy" ? "Groovy" : id === "xml" ? "XML" : id || "Code";
       const selected = contexts.get(ed.getModel());
       if (selected) label.textContent += " · " + simple(selected);
       lang.title = selected || label.textContent;
@@ -2003,6 +2101,9 @@
         indentationRules: { increaseIndentPattern: /[({[]\s*$/, decreaseIndentPattern: /^\s*[)\]}]/ }
       });
     }
+    enableEditorLanguages(JPQL_LANG);
+    if (!has(JPQL_LANG)) L.register({ id: JPQL_LANG, aliases: ["JPQL Axelor"] });
+    L.setMonarchTokensProvider(JPQL_LANG, jpqlGrammar);
     if (!has(ACTION_XML_LANG)) L.register({ id: ACTION_XML_LANG, aliases: ["XML Axelor"] });
     L.setMonarchTokensProvider(ACTION_XML_LANG, { tokenPostfix: ".xml", ignoreCase: true, tokenizer });
     L.setLanguageConfiguration(ACTION_XML_LANG, {
@@ -2015,7 +2116,7 @@
         decreaseIndentPattern: /^\s*(?:<\/|[)\]}])/
       }
     });
-    providers(m);
+    providers(m, domainPath);
     const css = document.createElement("style");
     css.textContent = `
     .axp-panel{
