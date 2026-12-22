@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Axelor ↔ pont VS Code
 // @namespace    axelor-vscode-bridge
-// @version      0.3.0
+// @version      0.3.1
 // @description  Modifier les champs de code Axelor (éditeurs Monaco) dans VS Code. Nécessite l'extension VS Code compagnon "Axelor Bridge".
 // @license      MIT
 // @match        http://localhost:*/*
@@ -521,18 +521,43 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
   var nested = /* @__PURE__ */ new Set(["plain", "comment", "dq", "sq"]);
   var tokenizer = {};
   var scanners = {};
-  for (const [state, entries] of Object.entries(rules)) {
+  var embedded = { groovy: GROOVY_LANG };
+  function compileState(state, entries) {
     tokenizer[state] = entries.map(([re, token, to]) => {
       if (!to) return [re, token];
       const a = { token };
-      if (to === "back" || state === "groovy") a.next = "@pop";
-      else if (nested.has(to) || to === "groovy") a.next = "@" + to;
+      if (to === "back" || embedded[state]) a.next = "@pop";
+      else if (nested.has(to) || embedded[to]) a.next = "@" + to;
       else a.switchTo = "@" + to;
-      if (to === "groovy") a.nextEmbedded = GROOVY_LANG;
-      if (state === "groovy") a.nextEmbedded = "@pop";
+      if (embedded[to]) a.nextEmbedded = embedded[to];
+      if (embedded[state]) a.nextEmbedded = "@pop";
       return [re, a];
     });
     scanners[state] = entries.map(([re, , to]) => [new RegExp(re.source, "iy"), to]);
+  }
+  for (const [state, entries] of Object.entries(rules)) compileState(state, entries);
+  function enableEditorLanguages(jpqlLanguage) {
+    embedded.javascript = "javascript";
+    compileState("script", [
+      [/language\s*=\s*(?:"(?:js|javascript)"|'(?:js|javascript)')/, "attribute.value", "javascriptTag"],
+      ...rules.script
+    ]);
+    compileState("javascriptTag", [...attrs, [/>/, "delimiter", "javascriptBody"]]);
+    compileState("javascriptBody", [
+      [/<!\[CDATA\[/, "delimiter.cdata", "javascript"],
+      ...rules.body.slice(1)
+    ]);
+    compileState("javascript", [[/\]\]>/, "delimiter.cdata", "javascriptBody"]]);
+    embedded.jpql = jpqlLanguage;
+    compileState("root", [[/<(?:[\w.-]+:)?domain(?=[\s/>]|$)/, "tag", "domainTag"], ...rules.root]);
+    compileState("domainTag", [...attrs, [/>/, "delimiter", "domainBody"]]);
+    compileState("domainBody", [
+      [/<!\[CDATA\[/, "delimiter.cdata", "jpql"],
+      [/<!--/, "comment", "comment"],
+      [/<\/(?:[\w.-]+:)?domain\s*>/, "tag", "root"],
+      [/[^<]+/, ""]
+    ]);
+    compileState("jpql", [[/\]\]>/, "delimiter.cdata", "domainBody"]]);
   }
   var indexes = /* @__PURE__ */ new WeakMap();
   function scan(text, input) {
@@ -540,7 +565,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     let pos = 0, found = false;
     const marks = [[0, state]];
     while (pos < text.length) {
-      if (state === "groovy") {
+      if (embedded[state]) {
         const start = pos;
         pos = text.indexOf("]]>", pos);
         if (!found && /\S/.test(text.slice(start, pos < 0 ? text.length : pos))) found = true;
@@ -1287,7 +1312,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
       return [...names];
     });
   }
-  function createProvider(L, bridge = false) {
+  function createProvider(L, bridge = false, domainPath2) {
     const K = L.CompletionItemKind;
     function snippet(label2, body, detail, kind = K.Snippet) {
       return {
@@ -1417,7 +1442,8 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     const provider2 = {
       triggerCharacters: [".", "$", "<", "(", "_", '"', "'", "-", ",", ":"],
       provideCompletionItems(model, p, ctx, token) {
-        const mode = context(model, p), line = model.getLineContent(p.lineNumber);
+        const xmlState = context(model, p), line = model.getLineContent(p.lineNumber);
+        const mode = xmlState === "domainBody" ? "root" : xmlState;
         const left = line.slice(0, p.column - 1), word = left.match(/\$?\w*$/)[0];
         const version = model.getVersionId?.();
         const stale = () => token?.isCancellationRequested || model.isDisposed?.() || version !== model.getVersionId?.();
@@ -1454,6 +1480,13 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
         });
         const path = (type, text, kind) => paths(type, text.match(pathEnd), kind);
         const picked = contexts.get(model);
+        if (mode === "jpql" && domainPath2) {
+          const source2 = beforeCursor(model, p, left);
+          const scope = xmlScope(source2, model, p);
+          const parent = [...scope.stack].reverse().find((t2) => t2.attrs.model);
+          const ref = domainPath2(source2, parent?.attrs.model || picked);
+          return ref ? path(ref.type, ref.trail + ref.prefix, "filter") : empty;
+        }
         const script = mode === "groovy" && model.getLanguageId() !== GROOVY_LANG;
         const markup = mode === "sq" || mode === "dq";
         let source, owner = picked, expression = false;
@@ -1590,11 +1623,47 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
     return provider2;
   }
 
+  // userscript/src/jpql.js
+  var JPQL_LANG = "axelor-jpql";
+  function mask(query) {
+    return query.replace(/'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, " ");
+  }
+  function domainPath(source, owner) {
+    const start = source.lastIndexOf("<![CDATA[");
+    if (start < 0) return;
+    const query = mask(source.slice(start + 9));
+    const tail = query.match(/(?<![\w$.:])([a-z_]\w*)\.((?:[a-z_]\w*\.)*)(\w*)$/i);
+    if (!tail) return;
+    const scopes = [/* @__PURE__ */ new Map([["self", { name: owner, path: [] }]])];
+    function lookup(key) {
+      for (let i = scopes.length - 1; i >= 0; i--) {
+        const match = scopes[i].get(key.toLowerCase());
+        if (match) return match;
+      }
+    }
+    const declarations = /[()]|\b(from|join)\s+(?:fetch\s+)?([a-z_]\w*(?:\.[a-z_]\w*)*)\s+(?:as\s+)?([a-z_]\w*)\b/gi;
+    for (const match of query.slice(0, tail.index).matchAll(declarations)) {
+      if (match[0] === "(") scopes.push(/* @__PURE__ */ new Map());
+      else if (match[0] === ")") {
+        if (scopes.length > 1) scopes.pop();
+      } else {
+        const [, verb, entity, alias] = match;
+        const [base, ...path] = entity.split(".");
+        const parent = verb.toLowerCase() === "join" && path.length && lookup(base);
+        const type2 = parent ? { name: parent.name, path: [...parent.path, ...path] } : { name: entity, path: [] };
+        if (alias.toLowerCase() !== "self") scopes.at(-1).set(alias.toLowerCase(), type2);
+      }
+    }
+    const type = lookup(tail[1]);
+    if (type?.name) return { type, trail: tail[2], prefix: tail[3] };
+  }
+
   // userscript/src/assistance.ts
+  enableEditorLanguages(JPQL_LANG);
   var provider = createProvider({
     CompletionItemKind: new Proxy({}, { get: (_, name) => String(name) }),
     CompletionItemInsertTextRule: { InsertAsSnippet: 1 }
-  }, true);
+  }, true, domainPath);
   async function assist(request, text, language) {
     const reply = { type: "assisted", id: request.id, items: [] };
     switch (request.op) {
@@ -1644,7 +1713,7 @@ VS Code est-il ouvert avec l'extension Axelor Bridge ?`;
 
   // userscript/src/log.ts
   var LOG_PREFIX = "[Axelor ↔ VS Code]";
-  var BUILD_ID = true ? "0.3.0 2026-12-22T07:06:29.501Z" : "dev";
+  var BUILD_ID = true ? "0.3.1 2026-12-22T09:50:56.563Z" : "dev";
   function log(...parts) {
     console.info(LOG_PREFIX, ...parts);
   }
@@ -2133,7 +2202,8 @@ ${BUTTON_SELECTOR}[data-state="connecting"] { cursor: progress !important; }
         assistance: true,
         title: document.title,
         url: window.location.href,
-        syntax: detectLanguage(this.currentText(), this.info?.language ?? "plaintext"),
+        // Keep meta.language for the history path. Syntax describes the whole document.
+        syntax: this.info?.language ?? "plaintext",
         text: this.currentText(),
         selections: this.selections(),
         axelor: this.meta()
